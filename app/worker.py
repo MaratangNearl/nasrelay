@@ -17,6 +17,10 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def stored_size(item):
+    return item.get("stored_size", item["size"])
+
+
 def public_job(job, rates=None):
     fields = ("id", "direction", "mode", "sources", "destination", "status", "created_at", "finished_at",
               "total_files", "total_bytes", "completed_files", "completed_bytes", "transferred_bytes",
@@ -262,7 +266,11 @@ class TransferWorker:
                     remote = create_remote(self.store.unseal(job["profile"]))
                     source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
             errors = [f"{f['source']}: {f['error']}" for f in job["files"] if f.get("error")]
-            warnings = []
+            warnings = [
+                f"{f['source']}: WebDAV 원본 크기 {f['size']:,}바이트와 다운로드 크기 "
+                f"{f['stored_size']:,}바이트가 다릅니다. HTTP 응답과 NAS 저장 크기를 확인해 복사했습니다."
+                for f in job["files"] if f["phase"] == "done" and "stored_size" in f
+            ]
             if job["mode"] == "move" and not errors:
                 for directory in reversed(job["directories"]):
                     self.checkpoint(job_id)
@@ -282,7 +290,7 @@ class TransferWorker:
                 if latest["cancel_requested"]:
                     self.store.patch(job_id, status="cancelled", finished_at=now(), current_file="")
                 else:
-                    retained = sum(item["size"] for item in latest["files"] if item["phase"] in ("done", "copied", "staged"))
+                    retained = sum(stored_size(item) for item in latest["files"] if item["phase"] in ("done", "copied", "staged"))
                     self.store.patch(job_id, status="paused" if latest.get("pause_requested") else "queued", transferred_bytes=retained)
         except Interrupted:
             if self.stop.is_set():
@@ -306,14 +314,15 @@ class TransferWorker:
         def save():
             done = [f for f in job["files"] if f["phase"] == "done"]
             return self.store.patch(job_id, files=job["files"], completed_files=len(done),
-                                    completed_bytes=sum(f["size"] for f in done))
+                                    completed_bytes=sum(stored_size(f) for f in done),
+                                    total_bytes=sum(stored_size(f) for f in job["files"]))
 
         if item["phase"] == "pending":
             self.unchanged(source.stat(item["source"]), item)
             destination.mkdir(posixpath.dirname(item["target"]))
             if destination.exists(item["target"]):
                 raise FileExistsError(f"대상 파일이 이미 있습니다: {item['target']}")
-            base = sum(f["size"] for f in job["files"] if f["phase"] in ("done", "copied", "staged"))
+            base = sum(stored_size(f) for f in job["files"] if f["phase"] in ("done", "copied", "staged"))
             transferred, last = 0, 0.0
             self.store.patch(job_id, transferred_bytes=base)
 
@@ -327,21 +336,28 @@ class TransferWorker:
                     last = time.monotonic()
 
             try:
+                content_length = None
                 if direction == "download":
                     fd, item['destination_mode'] = self.nas.create_download_temp(temp)
                     with os.fdopen(fd, "wb") as output:
                         def receive(data):
                             output.write(data)
                             progress(data)
-                        remote.download(item["source"], receive)
+                        content_length = remote.download(item["source"], receive)
                         output.flush()
                         os.fsync(output.fileno())
                 else:
                     with self.nas.local(item["source"]).open("rb") as input_file:
                         remote.upload(temp, input_file, progress)
-                if destination.stat(temp)["size"] != item["size"] or transferred != item["size"]:
-                    raise ValueError("전송 크기가 원본과 다릅니다. 원본을 보존합니다.")
+                saved_bytes = destination.stat(temp)["size"]
+                mismatch = saved_bytes != item["size"] or transferred != item["size"]
+                if mismatch and not (direction == "download" and job.get("protocol") == "webdav"
+                                     and job["mode"] == "copy" and content_length == transferred == saved_bytes):
+                    raise ValueError(f"전송 크기가 원본과 다릅니다. 원본을 보존합니다. "
+                                     f"(예상 {item['size']:,} / 전송 {transferred:,} / 저장 {saved_bytes:,}바이트)")
                 self.unchanged(source.stat(item["source"]), item)
+                if mismatch:
+                    item["stored_size"] = saved_bytes
                 item["phase"] = "staged"
                 save()  # Durable before publication; recovery can identify a completed rename.
                 self.store.patch(job_id, transferred_bytes=base + transferred)
@@ -350,10 +366,11 @@ class TransferWorker:
                     destination.remove(temp)
                 raise
 
+        target_size = stored_size(item) if job["mode"] == "copy" else item["size"]
         if item["phase"] == "staged":
             self.checkpoint(job_id)
             if destination.exists(temp):
-                if destination.stat(temp)["size"] != item["size"]:
+                if destination.stat(temp)["size"] != target_size:
                     raise ValueError("임시 파일 크기 검증 실패")
                 if direction == "download":
                     local_temp, target = self.nas.local(temp), self.nas.local(item["target"])
@@ -374,14 +391,14 @@ class TransferWorker:
                     if destination.exists(item["target"]):
                         raise FileExistsError(f"대상 파일이 이미 있습니다: {item['target']}")
                     remote.rename(temp, item["target"])
-            if destination.stat(item["target"])["size"] != item["size"]:
+            if destination.stat(item["target"])["size"] != target_size:
                 raise ValueError("최종 파일 크기 검증 실패")
             item["phase"] = "copied"
             save()
 
         if item["phase"] == "copied":
             self.checkpoint(job_id)
-            if destination.stat(item["target"])["size"] != item["size"]:
+            if destination.stat(item["target"])["size"] != target_size:
                 raise ValueError("원본 삭제 전 대상 파일 검증 실패")
             if job["mode"] == "move":
                 try:

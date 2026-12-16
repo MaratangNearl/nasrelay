@@ -48,6 +48,8 @@ class TelegramBot:
         if not config["enabled"]:
             return
         labels = {"succeeded": "✅ 전송 성공", "failed": "❌ 전송 실패", "cancelled": "⏹ 전송 취소"}
+        if job["status"] == "succeeded" and job.get("warnings"):
+            labels["succeeded"] = "⚠️ 전송 완료 (경고 있음)"
         message = (f"{labels[job['status']]}\n"
                    f"{job.get('profile_name') or '원격 서버'} · {job.get('protocol', 'ftp').upper()} · {'서버 → NAS' if job['direction'] == 'download' else 'NAS → 서버'} · "
                    f"{'이동' if job['mode'] == 'move' else '복사'}\n"
@@ -57,7 +59,7 @@ class TelegramBot:
         if job.get("error"):
             message += "\n오류: " + job["error"][:1200]
         if job.get("warnings"):
-            message += "\n" + "\n".join(job["warnings"])[:1000]
+            message += "\n경고: " + "\n".join(job["warnings"])[:1000]
         self.send(config, message)
 
     def status(self):

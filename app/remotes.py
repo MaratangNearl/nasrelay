@@ -296,6 +296,14 @@ class WebDAVStorage(Storage):
                 self.check(response)
                 for chunk in response.iter_bytes(chunk_size=BLOCK_SIZE):
                     callback(chunk)
+                # Only a full, unencoded response can verify the bytes written by
+                # iter_bytes independently of the WebDAV file size.
+                length = response.headers.get('content-length', '')
+                if (response.status_code == 200 and 'content-range' not in response.headers
+                        and 'transfer-encoding' not in response.headers
+                        and response.headers.get('content-encoding', 'identity').strip().lower() == 'identity'
+                        and length.isascii() and length.isdecimal()):
+                    return int(length)
         except httpx.TransportError as exc:
             # Do not expose signed URLs or credentials through exception strings.
             raise RetryableTransferError(f'WebDAV 다운로드 연결이 끊겼습니다 ({type(exc).__name__})') from None

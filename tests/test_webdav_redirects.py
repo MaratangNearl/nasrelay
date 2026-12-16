@@ -7,6 +7,7 @@ import pytest
 
 from app.remotes import WebDAVStorage
 from app.store import Store
+from app.telegram import TelegramBot
 from app.worker import TransferWorker
 from app.storage import RetryableTransferError
 from remote_servers import webdav_server
@@ -86,19 +87,32 @@ def test_redirected_download_checks_final_error_and_keeps_dav_writes_local():
         storage.close()
 
 
-@pytest.mark.parametrize('mode', ['copy', 'move'])
-def test_worker_copies_webdav_file_via_external_redirect(tmp_path, mode):
+@pytest.mark.parametrize('mode, difference, status, has_length, succeeds', [
+    ('copy', 0, 200, True, True),
+    ('move', 0, 200, True, True),
+    ('copy', 8, 200, True, True),
+    ('copy', -8, 200, True, True),
+    ('move', 8, 200, True, False),
+    ('copy', -8, 206, True, False),
+    ('copy', 8, 200, False, False),
+])
+def test_worker_copies_webdav_file_via_external_redirect(tmp_path, mode, difference, status,
+                                                        has_length, succeeds, monkeypatch):
     payload = os.urandom(650000)
+    response_body = payload + b'extra!!!' if difference > 0 else payload[:len(payload) + difference]
     downloads = []
 
     class CDN(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
         def do_GET(self):
             downloads.append((self.path, self.headers.get('Authorization')))
-            self.send_response(200)
-            self.send_header('Content-Length', str(len(payload)))
+            self.send_response(status)
+            if has_length:
+                self.send_header('Content-Length', str(len(response_body)))
+            if status == 206:
+                self.send_header('Content-Range', f'bytes 0-{len(response_body) - 1}/{len(payload)}')
             self.end_headers()
-            self.wfile.write(payload)
+            self.wfile.write(response_body)
 
     cdn = ThreadingHTTPServer(('127.0.0.1', 0), CDN)
     thread = threading.Thread(target=cdn.serve_forever, daemon=True)
@@ -116,11 +130,42 @@ def test_worker_copies_webdav_file_via_external_redirect(tmp_path, mode):
             job_id = worker.submit(profile, 'download', mode, ['/My Pack/movie.mp4'], '/')['id']
             worker.execute(store.job(job_id))
             job = store.job(job_id)
+            assert downloads == [('/signed/movie.mp4?token=a%2Fb', None)]
+            if not succeeds:
+                assert job['status'] == 'failed', job['error']
+                assert '전송 크기가 원본과 다릅니다' in job['error']
+                assert source.read_bytes() == payload
+                assert not list(nas.iterdir())
+                return
             assert job['status'] == 'succeeded', job['error']
             assert job['completed_files'] == 1
-            assert (nas / 'movie.mp4').read_bytes() == payload
+            assert job['total_bytes'] == job['completed_bytes'] == len(response_body)
+            assert (nas / 'movie.mp4').read_bytes() == response_body
             assert source.exists() == (mode == 'copy')
-            assert downloads == [('/signed/movie.mp4?token=a%2Fb', None)]
+            if not difference:
+                assert not job['warnings']
+                return
+
+            assert f'{len(payload):,}바이트' in job['warnings'][0]
+            assert f'{len(response_body):,}바이트' in job['warnings'][0]
+            assert job['files'][0]['size'] == len(payload)
+
+            # Recover an already-published copy from a crash before recording it.
+            job['files'][0]['phase'] = 'staged'
+            queued = store.patch(job_id, status='queued', files=job['files'], warnings=[])
+            worker.execute(queued)
+            recovered = store.job(job_id)
+            assert recovered['status'] == 'succeeded', recovered['error']
+            assert recovered['warnings'] == job['warnings']
+            assert len(downloads) == 1
+
+            bot = TelegramBot(store)
+            messages = []
+            monkeypatch.setattr(bot, 'config', lambda: {'enabled': True})
+            monkeypatch.setattr(bot, 'send', lambda config, message: messages.append(message))
+            bot.notify(recovered)
+            assert messages[0].startswith('⚠️ 전송 완료 (경고 있음)')
+            assert recovered['warnings'][0] in messages[0]
     finally:
         store.close()
         cdn.shutdown()
