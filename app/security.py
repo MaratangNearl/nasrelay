@@ -31,7 +31,7 @@ class AuthService:
     def __init__(self, store, legacy_password="", legacy_database=False):
         self.store = store
         self.lock = threading.RLock()
-        self.sessions = {}
+        self.sessions = self.store.get("sessions", {})
         self.attempts = {}
         with self.store.lock:
             if self.store.get("account") is None:
@@ -51,11 +51,12 @@ class AuthService:
             raise HTTPException(429, "인증 시도가 많습니다. 5분 후 다시 시도하세요.")
         self.attempts[address] = (count + 1, start)
 
-    def issue(self, account):
+    def issue(self, account, remember=False):
         current = time.time()
         self.sessions = {k:v for k,v in self.sessions.items() if v["expires"] > current and v["generation"] == account["generation"]}
         token = secrets.token_urlsafe(32)
-        self.sessions[self.token_key(token)] = {"expires": current + 86400, "generation": account["generation"]}
+        self.sessions[self.token_key(token)] = {"expires": current + (365 if remember else 1) * 86400, "generation": account["generation"], "remember": remember}
+        self.store.set("sessions", {k: v for k, v in self.sessions.items() if v.get("remember")})
         return token
 
     @staticmethod
@@ -74,7 +75,7 @@ class AuthService:
 
     def status(self, token):
         account = self.authorize(token, allow_password_change=True)
-        return {"username": "admin", "must_change_password": account["must_change_password"],
+        return {"username": account.get("username", "admin"), "must_change_password": account["must_change_password"],
                 "totp_enabled": bool(account["totp_secret"]), "recovery_codes_remaining": len(account["recovery_hashes"]),
                 "migrated": account.get("migrated", False)}
 
@@ -103,12 +104,12 @@ class AuthService:
                 return True
         return False
 
-    def login(self, username, password, code, address):
+    def login(self, username, password, code, address, remember=False):
         with self.lock, self.store.lock:
             self.limit(address)
             account = self.store.get("account")
             valid_password = password_matches(password, account["password"])
-            if username != "admin" or not valid_password:
+            if username != account.get("username", "admin") or not valid_password:
                 raise HTTPException(401, "아이디 또는 비밀번호가 올바르지 않습니다.")
             if account["totp_secret"] and not code:
                 return {"requires_totp": True}, None
@@ -116,7 +117,7 @@ class AuthService:
                 raise HTTPException(401, "인증 코드가 올바르지 않거나 이미 사용되었습니다. 새 코드 또는 복구 코드를 입력하세요.")
             self.store.set("account", account)
             self.attempts.pop(address, None)
-            return {"ok": True, "must_change_password": account["must_change_password"]}, self.issue(account)
+            return {"ok": True, "must_change_password": account["must_change_password"]}, self.issue(account, remember)
 
     def reauthenticate(self, account, password, code, address):
         self.limit(address)
@@ -135,7 +136,7 @@ class AuthService:
             account.update(password=password_hash(new_password), must_change_password=False,
                            generation=account["generation"] + 1, pending_totp=None)
             self.store.set("account", account)
-            return self.issue(account)
+            return self.issue(account, self.remembered(token))
 
     def setup_totp(self, token, password, address):
         with self.lock, self.store.lock:
@@ -147,7 +148,7 @@ class AuthService:
             account["pending_totp"] = {"secret": self.store.seal(secret), "expires": time.time() + 600,
                                        "session": self.token_key(token)}
             self.store.set("account", account)
-            uri = pyotp.TOTP(secret).provisioning_uri(name="admin", issuer_name="nasrelay")
+            uri = pyotp.TOTP(secret).provisioning_uri(name=account.get("username", "admin"), issuer_name="nasrelay")
             output = BytesIO()
             qrcode.make(uri).save(output, format="PNG")
             return {"secret": secret, "uri": uri, "qr_code": "data:image/png;base64," + base64.b64encode(output.getvalue()).decode(),
@@ -171,7 +172,7 @@ class AuthService:
                            recovery_hashes=[recovery_hash(value) for value in codes], generation=account["generation"] + 1)
             self.store.set("account", account)
             self.attempts.pop(address, None)
-            return codes, self.issue(account)
+            return codes, self.issue(account, self.remembered(token))
 
     def disable_totp(self, token, password, code, address):
         with self.lock, self.store.lock:
@@ -182,8 +183,23 @@ class AuthService:
             account.update(totp_secret=None, totp_last_counter=-1, recovery_hashes=[], pending_totp=None,
                            generation=account["generation"] + 1)
             self.store.set("account", account)
-            return self.issue(account)
+            return self.issue(account, self.remembered(token))
+
+    def remembered(self, token):
+        return self.sessions.get(self.token_key(token), {}).get("remember", False)
+
+    def change_username(self, token, username, password, code, address):
+        with self.lock, self.store.lock:
+            account = self.authorize(token)
+            username = username.strip()
+            if not username or any(c.isspace() or ord(c) < 32 for c in username):
+                raise ValueError("공백 없는 계정 이름을 입력하세요.")
+            self.reauthenticate(account, password, code, address)
+            account.update(username=username, generation=account["generation"] + 1, pending_totp=None)
+            self.store.set("account", account)
+            return self.issue(account, self.remembered(token))
 
     def logout(self, token):
         with self.lock:
             self.sessions.pop(self.token_key(token), None)
+            self.store.set("sessions", {k: v for k, v in self.sessions.items() if v.get("remember")})

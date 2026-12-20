@@ -26,3 +26,14 @@
 
 .job-speed{flex-shrink:0;color:#397750;font-variant-numeric:tabular-nums;white-space:nowrap}
 .job-meta>span.job-speed{max-width:none;overflow:visible;margin-left:auto}
+
+.selection-mode[aria-pressed="true"]{background:#397750;color:white;border-color:#397750}
+.history-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+:is(dialog,.login-card) form>label.inline-check{flex-direction:row;align-items:center}
+.conflict-row{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere;font-size:12px}
+.conflict-row input{flex-shrink:0;width:20px;height:20px}
+.conflict-row small{display:block;margin-top:5px;color:var(--muted)}
+#conflictList{max-height:45vh;overflow:auto;margin-bottom:15px}
+.job-status.waiting_conflicts{background:#faf1df;color:#a68a4a}
+.install-app{margin-bottom:12px}
+@media(pointer:coarse){.explorer:not(.selecting) .file-row>input,.explorer:not(.selecting) .select-all{visibility:hidden}.explorer.selecting .file-row{min-height:48px;cursor:pointer}.explorer.selecting .file-row>input{pointer-events:none}}

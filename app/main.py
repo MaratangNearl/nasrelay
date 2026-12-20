@@ -28,6 +28,7 @@ class Login(BaseModel):
     username: str = Field(default="admin", max_length=80)
     password: str = Field(max_length=1024)
     code: str = Field(default="", max_length=100)
+    remember: bool = False
 
 
 class Reauthentication(BaseModel):
@@ -37,6 +38,10 @@ class Reauthentication(BaseModel):
 
 class PasswordChange(Reauthentication):
     new_password: str = Field(min_length=12, max_length=1024)
+
+
+class UsernameChange(Reauthentication):
+    username: str = Field(min_length=1, max_length=80)
 
 
 class TOTPCode(BaseModel):
@@ -102,6 +107,15 @@ class Transfer(BaseModel):
     mode: Literal["copy", "move"] = "copy"
     sources: list[str] = Field(min_length=1, max_length=1000)
     destination: str = Field(default="/", max_length=2048)
+    auto_disconnect: bool = False
+
+
+class ConflictChoices(BaseModel):
+    choices: dict[str, Literal["overwrite", "skip"]]
+
+
+class HistoryDelete(BaseModel):
+    ids: list[str] | None = None
 
 
 class Folder(BaseModel):
@@ -152,6 +166,12 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
         app.state.connections = set()
         app.state.connection_attempts = {}
         app.state.connection_errors = {}
+        def auto_disconnect(profile_id):
+            with connection_lock:
+                app.state.connections.discard(profile_id)
+                app.state.connection_attempts.pop(profile_id, None)
+                app.state.connection_errors.pop(profile_id, None)
+        worker.on_disconnect = auto_disconnect
         if start_workers:
             worker.start()
             bot.start()
@@ -183,7 +203,7 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
         return request.client.host if request.client else "unknown"
 
     def set_session(response, token):
-        response.set_cookie("relay_session", token, httponly=True, samesite="strict", secure=secure_cookie, max_age=86400)
+        response.set_cookie("relay_session", token, httponly=True, samesite="strict", secure=secure_cookie, max_age=86400 * (365 if app.state.accounts.remembered(token) else 1))
 
     def profile(profile_id=None):
         profile_id = profile_id or app.state.store.get("selected_profile")
@@ -268,7 +288,7 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
 
     @app.post("/api/login")
     def login(body: Login, request: Request, response: Response):
-        result, token = app.state.accounts.login(body.username, body.password, body.code, address(request))
+        result, token = app.state.accounts.login(body.username, body.password, body.code, address(request), body.remember)
         if token:
             set_session(response, token)
         return result
@@ -286,6 +306,12 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
     @app.post("/api/auth/password")
     def change_password(body: PasswordChange, request: Request, response: Response, token: str = Depends(session_auth)):
         renewed = app.state.accounts.change_password(token, body.current_password, body.new_password, body.code, address(request))
+        set_session(response, renewed)
+        return {"ok": True}
+
+    @app.post("/api/auth/username")
+    def change_username(body: UsernameChange, request: Request, response: Response, token: str = Depends(auth)):
+        renewed = app.state.accounts.change_username(token, body.username, body.current_password, body.code, address(request))
         set_session(response, renewed)
         return {"ok": True}
 
@@ -315,7 +341,7 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
             return {"version": __version__, "connected": bool(selected and selected["connected"]), "profile": selected,
                     "profiles": profiles, "selected_profile_id": selected_id,
                     "telegram": {"enabled": config["enabled"], "chat_id": config["chat_id"], "has_token": bool(config["token"])},
-                    "jobs": [public_job(j, app.state.store.transfer_rates) for j in app.state.store.jobs()[:100]]}
+                    "jobs": [public_job(j, app.state.store.transfer_rates) for j in app.state.store.jobs()]}
 
     @app.get("/api/profiles", dependencies=[Depends(auth)])
     def list_profiles():
@@ -414,7 +440,15 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
             selected = profile(body.profile_id)
             if selected["id"] not in app.state.connections:
                 raise ValueError("서버를 먼저 연결하세요.")
-        return app.state.worker.submit(selected, body.direction, body.mode, body.sources, body.destination)
+        return app.state.worker.submit(selected, body.direction, body.mode, body.sources, body.destination, confirm_conflicts=True, auto_disconnect=body.auto_disconnect)
+
+    @app.delete("/api/history", dependencies=[Depends(auth)])
+    def delete_history(body: HistoryDelete):
+        return {"deleted": app.state.store.delete_history(body.ids)}
+
+    @app.post("/api/jobs/{job_id}/conflicts", dependencies=[Depends(auth)])
+    def resolve_conflicts(job_id: str, body: ConflictChoices):
+        return app.state.worker.resolve_conflicts(job_id, body.choices)
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(auth)])
     def get_job(job_id: str):
@@ -463,6 +497,10 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
         return {"ok": True}
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/service-worker.js")
+    def service_worker():
+        return FileResponse(STATIC / "service-worker.js", media_type="application/javascript")
 
     @app.get("/")
     def index():

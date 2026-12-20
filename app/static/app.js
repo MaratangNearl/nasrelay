@@ -14,6 +14,10 @@ let folderParent = '/';
 let editingProfileId = null;
 let account = null;
 let recoveryCodes = [];
+const historySelected = new Set();
+let conflictJob = null;
+const promptedConflicts = new Set();
+let lastJobMarkup = null;
 let authEpoch = 0;
 let authChangesInFlight = 0;
 const panes = {};
@@ -45,7 +49,7 @@ function toast(message, error = false) {
   setTimeout(() => element.remove(), error ? 9000 : 5000);
 }
 async function api(path, options = {}) {
-  const changesSession = ['/login','/logout','/auth/password','/auth/totp/enable','/auth/totp'].includes(path);
+  const changesSession = ['/login','/logout','/auth/password','/auth/username','/auth/totp/enable','/auth/totp'].includes(path);
   if (changesSession) { authChangesInFlight++; authEpoch++; }
   const requestEpoch = authEpoch;
   try {
@@ -202,7 +206,7 @@ function prepareTransfer(side, paths = null) {
   const moving = pendingTransfer.mode === 'move';
   $('#transferTitle').textContent = moving ? '파일 이동 확인' : '파일 복사 확인';
   $('#transferSummary').innerHTML = `<strong>${side === 'ftp' ? `${escapeHTML(state.profile.name)} → NAS` : `NAS → ${escapeHTML(state.profile.name)}`} · ${moving ? '이동' : '복사'}</strong><br>선택한 항목: ${selected.length.toLocaleString()}개 (폴더 내부 포함)<br>대상 폴더: <strong>${escapeHTML(pendingTransfer.destination)}</strong><ul>${selected.map(path => `<li>${escapeHTML(path)}</li>`).join('')}</ul>`;
-  $('#transferWarning').textContent = moving ? '이동 작업은 전송 및 크기 검증이 끝난 파일의 원본을 삭제합니다. 같은 이름의 대상 파일이 있으면 원본을 보존하고 실패로 표시합니다.' : '원본은 유지됩니다. 같은 이름의 대상 파일은 덮어쓰지 않습니다. 작업은 브라우저를 닫아도 계속됩니다.';
+  $('#transferWarning').textContent = moving ? '이동 작업은 전송 및 크기 검증이 끝난 파일의 원본을 삭제합니다. 같은 이름의 대상 파일은 개별 확인하며 건너뛰면 원본을 보존합니다.' : '원본은 유지됩니다. 같은 이름의 대상 파일은 덮어쓰기 또는 건너뛰기를 확인합니다. 작업은 브라우저를 닫아도 계속됩니다.';
   showDialog('#transferDialog');
 }
 
@@ -215,6 +219,14 @@ class Pane {
     this.entries = [];
     this.selected = new Set();
     this.anchor = -1;
+    this.selectionMode = false;
+    $('.selection-mode',this.root).addEventListener('click',event => {
+      this.selectionMode = !this.selectionMode;
+      this.root.classList.toggle('selecting', this.selectionMode);
+      event.currentTarget.setAttribute('aria-pressed', String(this.selectionMode));
+      event.currentTarget.textContent = this.selectionMode ? '선택 모드 종료' : '선택 모드';
+      this.paintSelection();
+    });
     this.generation = 0;
     this.suppressClick = false;
     this.sortKey = 'name';
@@ -301,9 +313,12 @@ class Pane {
     try {
       const data = await api(`/files/${this.side}?path=${encodeURIComponent(path)}${this.side === 'ftp' ? `&profile_id=${encodeURIComponent(profileId)}` : ''}`);
       if (generation !== this.generation || requestEpoch !== authEpoch || (this.side === 'ftp' && profileId !== state.profile?.id)) return;
+      const changedPath = this.path !== data.path;
       this.path = data.path;
       this.entries = data.entries;
-      this.selected.clear(); this.anchor = -1;
+      if (changedPath) this.selected.clear();
+      else this.selected = new Set([...this.selected].filter(path => data.entries.some(entry => entry.path === path)));
+      this.anchor = -1;
       $('.path-form input',this.root).value = this.path;
       this.render();
     } catch (err) {
@@ -325,7 +340,7 @@ class Pane {
   }
   render() {
     const entries = this.visible();
-    const dateFields = $$('.date-toggle:checked',this.root).map(input => input.value);
+    const dateFields = ['modified', ...$$('.date-toggle:checked',this.root).map(input => input.value)];
     const dates = entry => dateFields.length ? `<div class="file-dates">${dateFields.map(field => `<span class="file-date" data-field="${field}" title="${field === 'modified' ? '수정 날짜' : '만든 날짜'}${fileTimestamp(entry[field]) === null ? ': 서버 또는 파일 시스템에서 제공하지 않음' : ''}">${field === 'modified' ? '수정' : '만듦'} <time>${escapeHTML(formatFileDate(entry[field]))}</time></span>`).join('')}</div>` : '';
     $('.entry-count',this.root).textContent = `${this.entries.length.toLocaleString()}개 항목`;
     this.list.innerHTML = entries.length ? entries.map((entry,index) => `<div class="file-row" data-path="${escapeHTML(entry.path)}" data-index="${index}"><input type="checkbox" aria-label="${escapeHTML(entry.name)} 선택"><svg class="file-icon ${entry.is_dir ? 'folder-icon' : ''}" aria-hidden="true"><use href="#i-${entry.is_dir ? 'folder' : 'file'}"/></svg>${entry.is_dir ? `<button class="file-name folder-link" title="${escapeHTML(entry.name)} 폴더 열기">${escapeHTML(entry.name)}</button>` : `<span class="file-name" title="${escapeHTML(entry.name)}">${escapeHTML(entry.name)}</span>`}<span class="file-size">${entry.is_dir ? '폴더' : formatSize(entry.size)}</span><button class="drag-handle" draggable="true" aria-label="${escapeHTML(entry.name)} 전송 드래그" title="반대쪽 패널로 드래그">${icon('drag')}</button>${dates(entry)}</div>`).join('') : `<div class="empty-pane"><span class="empty-icon">${icon('folder')}</span><strong>${this.entries.length ? '검색 결과가 없습니다' : '폴더가 비어 있습니다'}</strong><p>${this.entries.length ? '다른 이름으로 검색해 보세요.' : '반대쪽 파일을 선택해 이 폴더로 전송하세요.'}</p></div>`;
@@ -338,9 +353,9 @@ class Pane {
     if (!row) return;
     const path = row.dataset.path;
     const index = Number(row.dataset.index);
-    if (event.target.closest('.folder-link') && !event.ctrlKey && !event.metaKey && !event.shiftKey) return this.load(path);
+    if (event.target.closest('.folder-link') && !this.selectionMode && !event.ctrlKey && !event.metaKey && !event.shiftKey) return this.load(path);
     if (event.target.closest('.drag-handle')) return;
-    if (event.target.matches('input[type="checkbox"]') || event.ctrlKey || event.metaKey) {
+    if (this.selectionMode || event.target.matches('input[type="checkbox"]') || event.ctrlKey || event.metaKey) {
       this.selected.has(path) ? this.selected.delete(path) : this.selected.add(path);
     } else if (event.shiftKey && this.anchor >= 0) {
       this.visible().slice(Math.min(index,this.anchor),Math.max(index,this.anchor)+1).forEach(entry => this.selected.add(entry.path));
@@ -371,7 +386,7 @@ class Pane {
     $(`#${this.side === 'ftp' ? 'download' : 'upload'}`).disabled = !state.connected || !count;
   }
   marquee(event) {
-    if (event.button !== 0 || event.pointerType !== 'mouse' || event.target.closest('button,input') || !this.entries.length) return;
+    if (this.selectionMode || event.button !== 0 || event.pointerType !== 'mouse' || event.target.closest('button,input') || !this.entries.length) return;
     const list = this.list;
     const rect = list.getBoundingClientRect();
     const startX = event.clientX - rect.left + list.scrollLeft;
@@ -417,13 +432,21 @@ function renderJobs() {
   $('#metricBytes').innerHTML = `${bytes}<span>${unit}</span>`;
   $('#queueCount').textContent = active.length;
   const showHistory = $('#showHistory').checked;
+  $('#historyActions').hidden = !showHistory;
+  for (const id of historySelected) if (!state.jobs.some(job => job.id === id && terminal(job.status))) historySelected.delete(id);
+  $('#historyDelete').disabled = !historySelected.size;
   const jobs = showHistory ? state.jobs : active;
   if (!jobs.length) {
+    lastJobMarkup = null;
     $('#jobList').innerHTML = `<div class="empty-jobs">${icon(showHistory ? 'clock' : 'check')}<div><strong>${showHistory ? '아직 전송 기록이 없습니다' : '대기 중인 작업이 없습니다'}</strong><p>파일을 선택하고 전송 버튼을 눌러 첫 작업을 시작해 보세요.</p></div></div>`;
     return;
   }
-  const labels = {queued:'대기 중',planning:'파일 확인 중',running:'전송 중',paused:'일시정지',succeeded:'전송 완료',failed:'실패',cancelled:'취소됨'};
-  $('#jobList').innerHTML = jobs.map(job => `<article class="job-card" data-job="${job.id}"><div class="job-heading">${icon(job.status === 'succeeded' ? 'check' : 'transfer')}<div class="job-title"><strong>${escapeHTML(job.direction === 'download' ? `${job.profile_name || '원격 서버'} → NAS` : `NAS → ${job.profile_name || '원격 서버'}`)} · ${job.mode === 'move' ? '이동' : '복사'} · ${escapeHTML(job.sources[0]?.split('/').pop())}${job.sources.length > 1 ? ` 외 ${job.sources.length-1}개` : ''}</strong><small>${escapeHTML((job.protocol || 'ftp').toUpperCase())} · ${escapeHTML(job.destination)} · ${new Date(job.created_at).toLocaleString('ko-KR')} · #${job.id.slice(0,8)}</small></div><span class="job-status ${job.status}">${job.pause_requested && job.status !== 'paused' ? '일시정지 요청 중' : labels[job.status]}</span></div><div class="job-progress"><progress max="100" value="${job.progress}" aria-label="작업 진행률"></progress><span>${job.progress}%</span></div><div class="job-meta"><span title="${escapeHTML(job.current_file)}">${job.completed_files}/${job.total_files}개 · ${formatSize(job.transferred_bytes)} / ${formatSize(job.total_bytes)}${job.current_file ? ` · ${escapeHTML(job.current_file)}` : ''}</span><span class="job-speed" title="최근 5초간 전송량으로 계산한 현재 속도">${formatSize(job.speed_bytes_per_second)}/s</span><div class="job-actions">${!terminal(job.status) ? `<button data-action="${job.status === 'paused' || job.pause_requested ? 'resume' : 'pause'}" ${job.cancel_requested ? 'disabled' : ''}>${job.status === 'paused' || job.pause_requested ? '재개' : '일시정지'}</button><button data-action="cancel" ${job.cancel_requested ? 'disabled' : ''}>${job.cancel_requested ? '취소 요청됨' : '작업 취소'}</button>` : ['failed','cancelled'].includes(job.status) ? '<button data-action="retry">재시도</button>' : ''}</div></div>${job.error ? `<p class="job-error">${escapeHTML(job.error)}</p>` : ''}${job.warnings?.length ? `<p class="job-error">${escapeHTML(job.warnings.join('\n'))}</p>` : ''}</article>`).join('');
+  const labels = {queued:'대기 중',planning:'파일 확인 중',running:'전송 중',paused:'일시정지',waiting_conflicts:'중복 확인 대기',succeeded:'전송 완료',failed:'실패',cancelled:'취소됨'};
+  const markup = jobs.map(job => `<article class="job-card" data-job="${job.id}"><div class="job-heading">${showHistory && terminal(job.status) ? `<input type="checkbox" class="history-check" aria-label="기록 선택" ${historySelected.has(job.id) ? 'checked' : ''}>` : ''}${icon(job.status === 'succeeded' ? 'check' : 'transfer')}<div class="job-title"><strong>${escapeHTML(job.direction === 'download' ? `${job.profile_name || '원격 서버'} → NAS` : `NAS → ${job.profile_name || '원격 서버'}`)} · ${job.mode === 'move' ? '이동' : '복사'} · ${escapeHTML(job.sources[0]?.split('/').pop())}${job.sources.length > 1 ? ` 외 ${job.sources.length-1}개` : ''}</strong><small>${escapeHTML((job.protocol || 'ftp').toUpperCase())} · ${escapeHTML(job.destination)} · ${new Date(job.created_at).toLocaleString('ko-KR')} · #${job.id.slice(0,8)}</small></div><span class="job-status ${job.status}">${job.pause_requested && job.status !== 'paused' ? '일시정지 요청 중' : labels[job.status]}</span></div><div class="job-progress"><progress max="100" value="${job.progress}" aria-label="작업 진행률"></progress><span>${job.progress}%</span></div><div class="job-meta"><span title="${escapeHTML(job.current_file)}">${job.completed_files}/${job.total_files}개${job.skipped_files ? ` · 건너뜀 ${job.skipped_files}개` : ''} · ${formatSize(job.transferred_bytes)} / ${formatSize(job.total_bytes)}${job.current_file ? ` · ${escapeHTML(job.current_file)}` : ''}</span><span class="job-speed" title="최근 5초간 전송량으로 계산한 현재 속도">${formatSize(job.speed_bytes_per_second)}/s</span><div class="job-actions">${job.status === 'waiting_conflicts' ? '<button data-action="conflicts">중복 파일 확인</button><button data-action="cancel">작업 취소</button>' : !terminal(job.status) ? `<button data-action="${job.status === 'paused' || job.pause_requested ? 'resume' : 'pause'}" ${job.cancel_requested ? 'disabled' : ''}>${job.status === 'paused' || job.pause_requested ? '재개' : '일시정지'}</button><button data-action="cancel" ${job.cancel_requested ? 'disabled' : ''}>${job.cancel_requested ? '취소 요청됨' : '작업 취소'}</button>` : ['failed','cancelled'].includes(job.status) ? '<button data-action="retry">재시도</button>' : ''}</div></div>${job.error ? `<p class="job-error">${escapeHTML(job.error)}</p>` : ''}${job.warnings?.length ? `<p class="job-error">${escapeHTML(job.warnings.join('\n'))}</p>` : ''}</article>`).join('');
+  if (lastJobMarkup !== markup) {
+    $('#jobList').innerHTML = markup;
+    lastJobMarkup = markup;
+  }
 }
 async function refreshState(initial = false, force = false) {
   if (refreshInFlight) {
@@ -449,6 +472,9 @@ async function performRefresh(initial = false) {
     updateConnection();
     $('#telegramDot').classList.toggle('on',state.telegram.enabled);
     renderJobs();
+    if ($('#conflictsDialog').open && !state.jobs.some(job => job.id === conflictJob?.id && job.status === 'waiting_conflicts')) $('#conflictsDialog').close();
+    const waiting = state.jobs.find(job => job.status === 'waiting_conflicts' && !promptedConflicts.has(job.id + JSON.stringify(job.conflicts)));
+    if (waiting && !$('dialog[open]')) openConflicts(waiting);
     if (initial) {
       await Promise.allSettled([panes.nas.load(),panes.ftp.load()]);
     } else {
@@ -473,7 +499,7 @@ $('#loginForm').addEventListener('submit',event => {
   event.preventDefault();
   formAction(event.currentTarget,async () => {
     const form = event.target;
-    const result = await api('/login',{method:'POST',body:JSON.stringify({username:form.elements.username.value,password:form.elements.password.value,code:form.elements.code.value.trim()})});
+    const result = await api('/login',{method:'POST',body:JSON.stringify({username:form.elements.username.value,password:form.elements.password.value,code:form.elements.code.value.trim(),remember:form.elements.remember.checked})});
     if (result.requires_totp) {
       $('#loginCodeField').hidden = false;
       form.elements.code.required = true;
@@ -532,7 +558,7 @@ $('#disconnect').addEventListener('click',async () => {
 $('#transferForm').addEventListener('submit',event => {
   event.preventDefault();
   formAction(event.currentTarget,async () => {
-    await api('/jobs',{method:'POST',body:JSON.stringify(pendingTransfer)});
+    await api('/jobs',{method:'POST',body:JSON.stringify({...pendingTransfer,auto_disconnect:$('#autoDisconnect').checked})});
     $('#transferDialog').close();
     const side = pendingTransfer.direction === 'download' ? 'ftp' : 'nas';
     panes[side].selected.clear(); panes[side].paintSelection();
@@ -558,9 +584,19 @@ $('#folderForm').addEventListener('submit',event => {
     $('#folderDialog').close(); await panes[folderSide].load(); toast('폴더를 만들었습니다.');
   });
 });
+function openConflicts(job) {
+  conflictJob = job;
+  promptedConflicts.add(job.id + JSON.stringify(job.conflicts));
+  $('#conflictList').innerHTML = job.conflicts.map((file,index) => `<label class="conflict-row"><input type="checkbox" data-index="${index}"><span>${escapeHTML(file.source)} → ${escapeHTML(file.target)}<small>원본 ${formatSize(file.size)} · 대상 ${formatSize(file.target_size)}</small></span></label>`).join('');
+  showDialog('#conflictsDialog');
+}
 $('#jobList').addEventListener('click',async event => {
   const button = event.target.closest('[data-action]');
   if (!button) return;
+  if (button.dataset.action === 'conflicts') {
+    openConflicts(state.jobs.find(job => job.id === button.closest('[data-job]').dataset.job));
+    return;
+  }
   button.disabled = true;
   try {
     await api(`/jobs/${button.closest('[data-job]').dataset.job}/${button.dataset.action}`,{method:'POST'});
@@ -588,7 +624,7 @@ $('#navHistory').addEventListener('click',() => {
 });
 $('#showHistory').addEventListener('change',renderJobs);
 $$('input[name="mode"]').forEach(input => input.addEventListener('change',() => {
-  $('#modeHelp').textContent = mode() === 'move' ? '이동: 전송과 크기 검증이 완료된 파일의 원본을 삭제합니다. 대상에 같은 이름의 파일이 있으면 원본을 보존합니다.' : '복사: 원본 파일을 유지합니다. 대상에 같은 이름의 파일이 있으면 건너뛰지 않고 실패로 표시합니다.';
+  $('#modeHelp').textContent = mode() === 'move' ? '이동: 전송과 크기 검증이 완료된 파일의 원본을 삭제합니다. 대상에 같은 이름의 파일이 있으면 원본을 보존합니다.' : '복사: 원본 파일을 유지합니다. 중복 파일은 개별 확인합니다.';
 }));
 panes.ftp = new Pane('ftp');
 panes.nas = new Pane('nas');
@@ -627,6 +663,7 @@ async function openSecurity() {
   try {
     account = await api('/auth/me');
     if (account.must_change_password) return openPasswordDialog();
+    $('#currentUsername').textContent = account.username;
     $('#totpSetupForm').reset();
     $('#totpDisableForm').reset();
     $('#totpSetupForm').hidden = false;
@@ -698,7 +735,7 @@ $('#closeRecovery').addEventListener('click',() => {
   $('#recoveryDialog').close(); $('#recoveryCodes').replaceChildren(); recoveryCodes = []; openSecurity();
 });
 $('#downloadRecovery').addEventListener('click',() => {
-  const blob = new Blob([`nasrelay · admin · TOTP 복구 코드\n각 코드는 한 번만 사용 가능합니다. 안전한 곳에 보관하세요.\n\n${recoveryCodes.join('\n')}\n`],{type:'text/plain;charset=utf-8'});
+  const blob = new Blob([`nasrelay · ${account?.username || 'admin'} · TOTP 복구 코드\n각 코드는 한 번만 사용 가능합니다. 안전한 곳에 보관하세요.\n\n${recoveryCodes.join('\n')}\n`],{type:'text/plain;charset=utf-8'});
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'nasrelay-recovery-codes.txt'; anchor.click();
   setTimeout(() => URL.revokeObjectURL(url),1000);
@@ -707,3 +744,58 @@ $('#securityDialog').addEventListener('close',() => {
   $('#totpQr').removeAttribute('src'); $('#totpKey').value = '';
   $('#totpSetupForm').reset(); $('#totpDisableForm').reset(); $('#totpEnableForm').reset();
 });
+
+$('#jobList').addEventListener('change',event => {
+  if (!event.target.matches('.history-check')) return;
+  lastJobMarkup = null;
+  const id = event.target.closest('[data-job]').dataset.job;
+  event.target.checked ? historySelected.add(id) : historySelected.delete(id);
+  $('#historyDelete').disabled = !historySelected.size;
+});
+$('#historySelectAll').addEventListener('click',() => {
+  state.jobs.filter(job => terminal(job.status)).forEach(job => historySelected.add(job.id)); renderJobs();
+});
+$('#historyClear').addEventListener('click',() => { historySelected.clear(); renderJobs(); });
+async function deleteHistory(all) {
+  if (!confirm(all ? '완료된 전송 기록을 모두 삭제할까요?' : '선택한 전송 기록을 삭제할까요?')) return;
+  try {
+    await api('/history',{method:'DELETE',body:JSON.stringify({ids:all ? null : [...historySelected]})});
+    historySelected.clear(); await refreshState(false,true);
+  } catch(err) { toast(err.message,true); }
+}
+$('#historyDelete').addEventListener('click',() => deleteHistory(false));
+$('#historyDeleteAll').addEventListener('click',() => deleteHistory(true));
+$('#conflictsAll').addEventListener('click',() => $$('#conflictList input').forEach(input => input.checked = true));
+$('#conflictsNone').addEventListener('click',() => $$('#conflictList input').forEach(input => input.checked = false));
+$('#conflictsForm').addEventListener('submit',event => {
+  event.preventDefault();
+  formAction(event.currentTarget,async () => {
+    const choices = Object.fromEntries($$('#conflictList input').map(input => [conflictJob.conflicts[Number(input.dataset.index)].source,input.checked ? 'overwrite' : 'skip']));
+    await api(`/jobs/${conflictJob.id}/conflicts`,{method:'POST',body:JSON.stringify({choices})});
+    $('#conflictsDialog').close(); await refreshState(false,true);
+  });
+});
+$('#openUsername').addEventListener('click',() => {
+  $('#securityDialog').close();
+  const form = $('#usernameForm'); form.reset(); form.elements.username.value = account.username;
+  $('#usernameCode').hidden = !account.totp_enabled; form.elements.code.required = account.totp_enabled;
+  showDialog('#usernameDialog');
+});
+$('#usernameForm').addEventListener('submit',event => {
+  event.preventDefault();
+  formAction(event.currentTarget,async () => {
+    await api('/auth/username',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(event.currentTarget)))});
+    event.currentTarget.reset(); $('#usernameDialog').close(); await openSecurity();
+  });
+});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/service-worker.js').catch(() => {});
+let installPrompt = null;
+window.addEventListener('beforeinstallprompt',event => {
+  event.preventDefault(); installPrompt = event; $('#installApp').hidden = false;
+});
+$('#installApp').addEventListener('click',async () => {
+  if (!installPrompt) return;
+  await installPrompt.prompt();
+  installPrompt = null; $('#installApp').hidden = true;
+});
+window.addEventListener('appinstalled',() => { $('#installApp').hidden = true; installPrompt = null; });

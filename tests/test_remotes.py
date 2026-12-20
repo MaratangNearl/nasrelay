@@ -70,7 +70,7 @@ def test_protocol_worker_recursive_transfer(remote, tmp_path, direction, mode):
     store = Store(tmp_path / 'queue')
     worker = TransferWorker(store, nas)
     try:
-        job_id = worker.submit(profile, direction, mode, ['/folder'], '/')['id']
+        job_id = worker.submit(profile, direction, mode, ['/folder'], '/', confirm_conflicts=True)['id']
         worker.execute(store.job(job_id))
         job = store.job(job_id)
         assert job['status'] == 'succeeded', job['error']
@@ -180,5 +180,26 @@ def test_pause_resume_preserves_source_and_cleans_partial_data(remote, tmp_path,
         assert store.job(job_id)['status'] == 'succeeded', store.job(job_id)['error']
         assert (target/'large').read_bytes() == payload
         assert not (source/'large').exists()
+    finally:
+        store.close()
+
+
+def test_remote_confirmed_overwrite(remote, tmp_path):
+    root, profile = remote
+    nas = tmp_path / 'nas'
+    nas.mkdir()
+    (nas / 'file').write_bytes(b'new')
+    (root / 'file').write_bytes(b'old')
+    store = Store(tmp_path / 'queue')
+    worker = TransferWorker(store, nas)
+    try:
+        job_id = worker.submit(profile, 'upload', 'copy', ['/file'], '/', confirm_conflicts=True)['id']
+        worker.execute(store.job(job_id))
+        assert store.job(job_id)['status'] == 'waiting_conflicts'
+        worker.resolve_conflicts(job_id, {'/file': 'overwrite'})
+        worker.execute(store.job(job_id))
+        job = store.job(job_id)
+        assert job['status'] == 'succeeded', job['error']
+        assert (root / 'file').read_bytes() == b'new'
     finally:
         store.close()

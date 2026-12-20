@@ -164,3 +164,26 @@ def test_web_pause_resume_cancel_and_retry_routes(client,environment):
     assert client.post(f'/api/jobs/{job_id}/cancel').json()['status'] == 'cancelled'
     assert client.post(f'/api/jobs/{job_id}/retry').status_code == 200
     assert client.get(f'/api/jobs/{job_id}').json()['status'] == 'queued'
+
+
+def test_history_deletion_and_auto_disconnect(client, environment):
+    login(client)
+    env = environment
+    (env['remote'] / 'file').write_bytes(b'abc')
+    assert client.post('/api/connection', json=env['profile']).status_code == 200
+    first = client.post('/api/jobs', json={'direction': 'download', 'sources': ['/file'], 'auto_disconnect': True}).json()
+    second = client.post('/api/jobs', json={'direction': 'download', 'sources': ['/file']}).json()
+    store, worker = client.app.state.store, client.app.state.worker
+    worker.execute(store.job(first['id']))
+    state = client.get('/api/state').json()
+    assert not state['connected']
+    assert sum(job['completed_bytes'] for job in state['jobs']) == 3
+    result = client.request('DELETE', '/api/history', json={'ids': [first['id'], second['id']]})
+    assert result.json()['deleted'] == 1
+    state = client.get('/api/state').json()
+    assert len(state['jobs']) == 1 and state['jobs'][0]['id'] == second['id']
+    assert sum(job['completed_files'] for job in state['jobs']) == 0
+    assert (env['nas'] / 'file').read_bytes() == b'abc'
+    assert client.post(f"/api/jobs/{second['id']}/cancel").status_code == 200
+    assert client.request('DELETE', '/api/history', json={'ids': None}).json()['deleted'] == 1
+    assert client.get('/api/state').json()['jobs'] == []

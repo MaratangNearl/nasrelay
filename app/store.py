@@ -108,5 +108,12 @@ class Store:
             rows = self.db.execute("SELECT body FROM jobs ORDER BY rowid DESC").fetchall()
             return [json.loads(row[0]) for row in rows]
 
+    def delete_history(self, ids=None):
+        with self.lock, self.db:
+            jobs = [j for j in self.jobs() if j["status"] in ("succeeded", "failed", "cancelled")
+                    and (ids is None or j["id"] in ids)]
+            self.db.executemany("DELETE FROM jobs WHERE id=?", [(j["id"],) for j in jobs])
+            return len(jobs)
+
     def close(self):
         self.db.close()

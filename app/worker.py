@@ -25,10 +25,13 @@ def public_job(job, rates=None):
     fields = ("id", "direction", "mode", "sources", "destination", "status", "created_at", "finished_at",
               "total_files", "total_bytes", "completed_files", "completed_bytes", "transferred_bytes",
               "current_file", "error", "cancel_requested", "pause_requested", "warnings",
-              "profile_id", "profile_name", "protocol")
+              "profile_id", "profile_name", "protocol", "conflicts", "auto_disconnect")
     result = {k: job.get(k) for k in fields}
     total = job.get("total_bytes", 0)
     result["progress"] = min(100, round(job.get("transferred_bytes", 0) * 100 / total, 1)) if total else (100 if job["status"] == "succeeded" else 0)
+    result["skipped_files"] = sum(x.get("phase") == "skipped" for x in job.get("files", []))
+    if job["status"] == "succeeded":
+        result["progress"] = 100
     result["failed_files"] = sum(bool(x.get("error")) for x in job.get("files", []))
     result["speed_bytes_per_second"] = rates.current(job['id']) if rates and job['status'] == 'running' else 0.0
     return result
@@ -39,6 +42,10 @@ class Interrupted(Exception):
 
 
 class Paused(Interrupted):
+    pass
+
+
+class ConflictPending(Exception):
     pass
 
 
@@ -61,6 +68,8 @@ def control_job(store, action, job_id=None):
                 raise ValueError("대상 작업이 없거나 여러 개입니다. /status에서 ID를 확인해 명령 뒤에 입력하세요.")
             job = eligible[0]
         if action == "pause":
+            if job["status"] == "waiting_conflicts":
+                raise ValueError("중복 파일을 확인한 후 일시정지하세요.")
             if job.get("cancel_requested") or job["status"] == "paused":
                 raise ValueError("이미 정지되었거나 취소 중인 작업입니다.")
             changes = {"pause_requested": True}
@@ -74,7 +83,7 @@ def control_job(store, action, job_id=None):
                 changes["status"] = "queued"
         elif action == "cancel":
             changes = {"cancel_requested": True, "pause_requested": False}
-            if job["status"] in ("paused", "queued"):
+            if job["status"] in ("paused", "queued", "waiting_conflicts"):
                 changes.update(status="cancelled", finished_at=now(), current_file="")
         else:
             raise ValueError("지원하지 않는 작업 명령입니다.")
@@ -91,6 +100,7 @@ class TransferWorker:
         self.active = {}
         self.active_lock = threading.RLock()
         self.max_parallel = 4
+        self.on_disconnect = lambda profile_id: None
 
     def start(self):
         for job in self.store.jobs():
@@ -107,7 +117,7 @@ class TransferWorker:
         with self.active_lock:
             return self.thread.is_alive() or any(item[0].is_alive() for item in self.active.values())
 
-    def submit(self, profile, direction, mode, sources, destination):
+    def submit(self, profile, direction, mode, sources, destination, confirm_conflicts=False, auto_disconnect=False):
         normalized = sorted(set(clean_path(p) for p in sources), key=lambda p: (len(p), p))
         if not normalized or "/" in normalized:
             raise ValueError("최상위 폴더 대신 그 안의 파일 또는 폴더를 선택하세요.")
@@ -122,6 +132,7 @@ class TransferWorker:
                "profile_id": profile.get("id"), "profile_name": profile.get("name", "원격 서버"),
                "protocol": profile.get("protocol", "ftp"), "mode": mode, "sources": selected, "destination": clean_path(destination),
                "status": "queued", "created_at": now(), "finished_at": None, "files": [], "directories": [],
+               "confirm_conflicts": confirm_conflicts, "auto_disconnect": auto_disconnect, "conflicts": [],
                "planned": False, "total_files": 0, "total_bytes": 0, "completed_files": 0,
                "completed_bytes": 0, "transferred_bytes": 0, "current_file": "", "error": "",
                "cancel_requested": False, "pause_requested": False, "warnings": [], "notified": False}
@@ -133,6 +144,54 @@ class TransferWorker:
         result = control_job(self.store, action, job_id)
         self.wake.set()
         return result
+
+    def resolve_conflicts(self, job_id, choices):
+        with self.store.lock:
+            job = self.store.job(job_id)
+            if job["status"] != "waiting_conflicts":
+                raise ValueError("중복 파일 확인 대기 중인 작업이 아닙니다.")
+            expected = {entry["source"] for entry in job["conflicts"]}
+            if set(choices) != expected or any(value not in ("overwrite", "skip") for value in choices.values()):
+                raise ValueError("모든 중복 파일에 대해 덮어쓰기 또는 건너뛰기를 선택하세요.")
+            for item in job["files"]:
+                if item["source"] in choices:
+                    item["conflict_choice"] = choices[item["source"]]
+            self.store.patch(job_id, files=job["files"], conflicts=[], status="queued")
+        self.wake.set()
+        return {"ok": True}
+
+    def find_conflicts(self, job, destination):
+        conflicts = []
+        parents = {"/": True}
+
+        def parent_exists(path):
+            if path not in parents:
+                parents[path] = parent_exists(posixpath.dirname(path)) and destination.exists(path) and destination.stat(path)["is_dir"]
+            return parents[path]
+
+        for index, item in enumerate(job["files"]):
+            self.checkpoint(job["id"])
+            if item["phase"] not in ("pending", "staged") or item.get("conflict_choice") or item.get("error"):
+                continue
+            if not parent_exists(posixpath.dirname(item["target"])):
+                continue
+            if item["phase"] == "staged":
+                temp = join(posixpath.dirname(item["target"]), f".ftn-{job['id']}-{index}.part")
+                if not destination.exists(temp):
+                    continue
+                if isinstance(destination, NAS) and destination.exists(item["target"]) and os.path.samefile(destination.local(temp), destination.local(item["target"])):
+                    continue
+            if destination.exists(item["target"]):
+                info = destination.stat(item["target"])
+                if not info["is_dir"]:
+                    conflicts.append({"source": item["source"], "target": item["target"],
+                                      "size": item["size"], "target_size": info["size"]})
+        if conflicts:
+            with self.store.lock:
+                self.checkpoint(job["id"])
+                self.store.patch(job["id"], status="waiting_conflicts", conflicts=conflicts, conflicts_notified=False, current_file="")
+            return True
+        return False
 
     def checkpoint(self, job_id):
         job = self.store.job(job_id)
@@ -231,6 +290,8 @@ class TransferWorker:
             source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
             if not job["planned"]:
                 job = self.plan(job, source)
+            if job.get("confirm_conflicts") and self.find_conflicts(job, destination):
+                return
             self.store.patch(job_id, status="running")
             self.store.transfer_rates.start(job_id)
             tracking = True
@@ -239,7 +300,14 @@ class TransferWorker:
                 destination.mkdir(directory["target"])
             for index, item in enumerate(job["files"]):
                 self.checkpoint(job_id)
-                if item["phase"] == "done" or item.get("error"):
+                if item["phase"] in ("done", "skipped") or item.get("error"):
+                    continue
+                if item.get("conflict_choice") == "skip":
+                    if item["phase"] == "staged":
+                        temp = join(posixpath.dirname(item["target"]), f".ftn-{job_id}-{index}.part")
+                        destination.remove(temp)
+                    item["phase"] = "skipped"
+                    self.store.patch(job_id, files=job["files"], transferred_bytes=sum(stored_size(f) for f in job["files"] if f["phase"] in ("done", "copied", "staged")))
                     continue
                 self.store.patch(job_id, current_file=item["source"])
                 try:
@@ -256,6 +324,11 @@ class TransferWorker:
                             self.checkpoint(job_id)
                             remote = create_remote(self.store.unseal(job["profile"]))
                             source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
+                except ConflictPending:
+                    if self.find_conflicts(job, destination):
+                        return
+                    self.store.patch(job_id, status="queued", current_file="")
+                    return
                 except Interrupted:
                     raise
                 except Exception as exc:
@@ -271,6 +344,8 @@ class TransferWorker:
                 f"{f['stored_size']:,}바이트가 다릅니다. HTTP 응답과 NAS 저장 크기를 확인해 복사했습니다."
                 for f in job["files"] if f["phase"] == "done" and "stored_size" in f
             ]
+            if any(f["phase"] == "skipped" for f in job["files"]):
+                warnings.append("중복 파일을 건너뛰었습니다.")
             if job["mode"] == "move" and not errors:
                 for directory in reversed(job["directories"]):
                     self.checkpoint(job_id)
@@ -282,8 +357,11 @@ class TransferWorker:
                         warnings.append(f"원본 폴더를 보존했습니다: {directory['source']}")
             with self.store.lock:
                 self.checkpoint(job_id)
+                auto_disconnect = self.store.job(job_id).get("auto_disconnect")
                 self.store.patch(job_id, status="failed" if errors else "succeeded", error="\n".join(errors)[:4000],
                                  warnings=warnings, finished_at=now(), current_file="")
+            if not errors and auto_disconnect:
+                self.on_disconnect(job.get("profile_id"))
         except Paused:
             with self.store.lock:
                 latest = self.store.job(job_id)
@@ -320,7 +398,9 @@ class TransferWorker:
         if item["phase"] == "pending":
             self.unchanged(source.stat(item["source"]), item)
             destination.mkdir(posixpath.dirname(item["target"]))
-            if destination.exists(item["target"]):
+            if destination.exists(item["target"]) and (item.get("conflict_choice") != "overwrite" or destination.stat(item["target"])["is_dir"]):
+                if job.get("confirm_conflicts") and not destination.stat(item["target"])["is_dir"]:
+                    raise ConflictPending()
                 raise FileExistsError(f"대상 파일이 이미 있습니다: {item['target']}")
             base = sum(stored_size(f) for f in job["files"] if f["phase"] in ("done", "copied", "staged"))
             transferred, last = 0, 0.0
@@ -375,22 +455,35 @@ class TransferWorker:
                 if direction == "download":
                     local_temp, target = self.nas.local(temp), self.nas.local(item["target"])
                     published = target.exists()
-                    if published:
+                    overwrite = item.get("conflict_choice") == "overwrite"
+                    if published and not overwrite:
                         if not os.path.samefile(local_temp, target):
+                            if job.get("confirm_conflicts") and not target.is_dir():
+                                raise ConflictPending()
                             raise FileExistsError(f"대상 파일이 이미 있습니다: {item['target']}")
                     self.nas.finish_download_permissions(temp, item.get('destination_mode'))
-                    if not published:
-                        os.link(local_temp, target)  # Atomic, never replaces an existing NAS file.
-                    local_temp.unlink()
+                    if overwrite:
+                        os.replace(local_temp, target)
+                    else:
+                        if not published:
+                            os.link(local_temp, target)
+                        local_temp.unlink()
                     fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
                     try:
                         os.fsync(fd)
                     finally:
                         os.close(fd)
                 else:
-                    if destination.exists(item["target"]):
-                        raise FileExistsError(f"대상 파일이 이미 있습니다: {item['target']}")
-                    remote.rename(temp, item["target"])
+                    if item.get("conflict_choice") == "overwrite":
+                        if destination.exists(item["target"]) and destination.stat(item["target"])["is_dir"]:
+                            raise FileExistsError(f"대상 경로가 폴더입니다: {item['target']}")
+                        remote.rename(temp, item["target"], overwrite=True)
+                    else:
+                        if destination.exists(item["target"]):
+                            if job.get("confirm_conflicts") and not destination.stat(item["target"])["is_dir"]:
+                                raise ConflictPending()
+                            raise FileExistsError(f"대상 파일이 이미 있습니다: {item['target']}")
+                        remote.rename(temp, item["target"])
             if destination.stat(item["target"])["size"] != target_size:
                 raise ValueError("최종 파일 크기 검증 실패")
             item["phase"] = "copied"

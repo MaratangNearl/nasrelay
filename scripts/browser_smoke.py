@@ -142,16 +142,15 @@ try:
         explorer = page.locator('[data-side=ftp]')
         explorer.locator('.refresh').click()
         expect(explorer.locator('.file-row')).to_have_count(5)
-        assert explorer.locator('.file-dates').count() == 0
+        assert explorer.locator('.file-dates').count() == 5
         explorer.locator('.display-filter summary').click()
-        explorer.locator('.date-toggle[value=modified]').check()
         explorer.locator('.date-toggle[value=created]').check()
         assert explorer.locator('.file-date').count() == 10
         expect(explorer.locator('[data-path="/z-unknown"] [data-field=modified] time')).to_have_text('—')
         for field in ['modified','created']:
             for name in ['file2','file3','file10']:
                 assert explorer.locator(f'[data-path="/{name}"] [data-field={field}] time').text_content() != '—'
-        assert page.locator('[data-side=nas] .file-dates').count() == 0
+        assert page.locator('[data-side=nas] [data-field=created]').count() == 0
         explorer.locator('.display-filter summary').click()
         for key, ascending, descending in [
             ('name',['file2','file3','file10','z-unknown'],['z-unknown','file10','file3','file2']),
@@ -176,7 +175,6 @@ try:
         explorer.locator('.filter').fill('')
         explorer.locator('.sort-key').select_option('name')
         explorer.locator('.display-filter summary').click()
-        explorer.locator('.date-toggle[value=modified]').uncheck()
         explorer.locator('.date-toggle[value=created]').uncheck()
         explorer.locator('.display-filter summary').click()
         page.unroute(listing_pattern, known_listing)
@@ -230,7 +228,8 @@ try:
         mobile = browser.new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,storage_state=context.storage_state())
         phone = mobile.new_page(); phone.on('pageerror',lambda err:errors.append(str(err)))
         phone.goto(url); phone.locator('#shell').wait_for(state='visible')
-        phone.locator('[data-side=nas] .file-row[data-path="/업로드"] input').check()
+        phone.locator('[data-side=nas] .selection-mode').click()
+        phone.locator('[data-side=nas] .file-row[data-path="/업로드"] .file-name').click()
         assert phone.locator('[data-side=nas] .file-row.selected').count() == 1
         phone.locator('.mode-switch label').last.click()
         phone.locator('#upload').click()
@@ -243,7 +242,6 @@ try:
         phone.locator('.job-status.succeeded').nth(1).wait_for()
         phone.locator('[data-side=nas] .file-row').first.wait_for()
         phone.locator('[data-side=nas] .display-filter summary').click()
-        phone.locator('[data-side=nas] .date-toggle[value=modified]').check()
         phone.locator('[data-side=nas] .date-toggle[value=created]').check()
         phone.locator('[data-side=nas] .display-filter summary').click()
         phone.locator('[data-side=nas] .sort-key').select_option('modified')

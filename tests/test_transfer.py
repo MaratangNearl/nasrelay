@@ -183,3 +183,29 @@ def test_legacy_nlst_fallback(environment):
         assert {x['name']:x['is_dir'] for x in entries} == {'한글.txt':False,'sub':True}
     finally:
         remote.close()
+
+
+@pytest.mark.parametrize('direction', ['download', 'upload'])
+def test_confirmed_conflict_choices_preserve_skipped_moves(environment, direction):
+    env = environment
+    source, target = (env['remote'], env['nas']) if direction == 'download' else (env['nas'], env['remote'])
+    for name in ('overwrite', 'skip'):
+        (source / name).write_bytes(b'new file')
+        (target / name).write_bytes(b'old')
+    worker, store = env['worker'], env['store']
+    job_id = worker.submit(env['profile'], direction, 'move', ['/overwrite', '/skip'], '/',
+                           confirm_conflicts=True)['id']
+    worker.execute(store.job(job_id))
+    job = store.job(job_id)
+    assert job['status'] == 'waiting_conflicts'
+    assert len(job['conflicts']) == 2
+    worker.resolve_conflicts(job_id, {'/overwrite': 'overwrite', '/skip': 'skip'})
+    worker.execute(store.job(job_id))
+    job = store.job(job_id)
+    assert job['status'] == 'succeeded', job['error']
+    assert job['completed_files'] == 1
+    assert job['completed_bytes'] == 8
+    assert (target / 'overwrite').read_bytes() == b'new file'
+    assert not (source / 'overwrite').exists()
+    assert (target / 'skip').read_bytes() == b'old'
+    assert (source / 'skip').read_bytes() == b'new file'

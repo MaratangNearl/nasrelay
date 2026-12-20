@@ -262,7 +262,7 @@ class FTPStorage(Storage):
         self.cwd(posixpath.dirname(clean_path(path)))
         self.ftp.storbinary("STOR " + self.remote(path), file, blocksize=256 * 1024, callback=callback)
 
-    def rename(self, source, destination):
+    def rename(self, source, destination, overwrite=False):
         self.cwd(posixpath.dirname(clean_path(destination)))
         self.ftp.rename(self.remote(source), self.remote(destination))
 

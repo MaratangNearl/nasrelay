@@ -79,6 +79,8 @@ def sftp_server(root):
                 os.link(self.local(source), self.local(target))
                 self.local(source).unlink()
             return self.operation(publish)
+        def posix_rename(self, source, target):
+            return self.operation(lambda: os.replace(self.local(source), self.local(target)))
 
     listener = socket.socket()
     listener.bind(('127.0.0.1', 0))

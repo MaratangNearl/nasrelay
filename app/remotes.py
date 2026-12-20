@@ -122,9 +122,12 @@ class SFTPStorage(Storage):
                 target.write(data)
                 callback(data)
 
-    def rename(self, source, destination):
+    def rename(self, source, destination, overwrite=False):
         # Standard SFTP rename fails when the destination exists; posix_rename overwrites.
-        self.sftp.rename(self.remote(source), self.remote(destination))
+        if overwrite:
+            self.sftp.posix_rename(self.remote(source), self.remote(destination))
+        else:
+            self.sftp.rename(self.remote(source), self.remote(destination))
 
     def close(self):
         try:
@@ -316,8 +319,8 @@ class WebDAVStorage(Storage):
         remaining = os.fstat(file.fileno()).st_size - file.tell()
         self.request('PUT', path, content=chunks(), headers={'Content-Length': str(remaining), 'Content-Type': 'application/octet-stream'})
 
-    def rename(self, source, destination):
-        self.request('MOVE', source, headers={'Destination': self.url(destination), 'Overwrite': 'F'})
+    def rename(self, source, destination, overwrite=False):
+        self.request('MOVE', source, headers={'Destination': self.url(destination), 'Overwrite': 'T' if overwrite else 'F'})
 
     def close(self):
         self.client.close()

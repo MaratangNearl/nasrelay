@@ -207,3 +207,23 @@ def test_fresh_install_uses_admin_admin_even_if_legacy_env_is_set(tmp_path):
         assert client.post('/api/login',json={'password':'unused-old-environment-password'}).status_code == 401
         assert client.post('/api/login',json={'password':'admin'}).json()['must_change_password']
         assert client.get('/api/state').status_code == 403
+
+
+def test_renamed_account_remembered_session_survives_restart(tmp_path):
+    data, nas = tmp_path / 'data', tmp_path / 'nas'
+    with TestClient(create_app(data, nas, start_workers=False)) as client:
+        client.headers['X-Relay-Request'] = '1'
+        onboard(client)
+        response = client.post('/api/login', json={'password': PASSWORD, 'remember': True})
+        assert 'Max-Age=31536000' in response.headers['set-cookie']
+        response = client.post('/api/auth/username', json={'username': 'owner', 'current_password': PASSWORD})
+        assert response.status_code == 200
+        assert 'Max-Age=31536000' in response.headers['set-cookie']
+        token = client.cookies['relay_session']
+    with TestClient(create_app(data, nas, start_workers=False)) as client:
+        client.headers['X-Relay-Request'] = '1'
+        client.cookies.set('relay_session', token, domain='testserver.local')
+        assert client.get('/api/auth/me').json()['username'] == 'owner'
+        assert client.post('/api/logout').status_code == 200
+        assert client.post('/api/login', json={'password': PASSWORD}).status_code == 401
+        assert client.post('/api/login', json={'username': 'owner', 'password': PASSWORD}).status_code == 200
