@@ -809,9 +809,11 @@ async function checkVersion() {
   try {
     const info = await api('/version');
     const label = info.status === 'update_available' ? `업데이트 가능 (v${info.latest_version})` : info.status === 'latest' ? '최신 버전' : '업데이트 확인 실패';
-    $('#versionStatus').textContent = `v${info.current_version} · ${label}`;
+    $('#versionStatus').textContent = label;
+    $('#versionStatus').dataset.status = info.status;
   } catch (_) {
-    $('#versionStatus').textContent = `v${state.version} · 업데이트 확인 실패`;
+    $('#versionStatus').textContent = '업데이트 확인 실패';
+    $('#versionStatus').dataset.status = 'unknown';
   }
 }
 $('#historyRetentionOpen').addEventListener('click', async () => {

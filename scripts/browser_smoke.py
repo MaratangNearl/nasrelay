@@ -47,12 +47,16 @@ for _ in range(100):
         urlopen(url + '/health'); break
     except Exception: time.sleep(.05)
 errors = []
+with urlopen(url + '/health') as response:
+    current_version = json.load(response)['version']
 try:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True,args=['--no-sandbox'])
         context = browser.new_context(viewport={'width':1440,'height':1100})
         page = context.new_page()
         page.on('pageerror',lambda err:errors.append(str(err)))
+        page.route('**/api/version', lambda route: route.fulfill(json={
+            'current_version': current_version, 'latest_version': '99.0.0', 'status': 'update_available'}))
         page.goto(url)
         page.locator('#loginDialog').wait_for(state='visible')
         assert page.locator(':modal').count() == 0
@@ -100,6 +104,9 @@ try:
         page.locator('#passwordForm input[name=confirmation]').fill('browser-test-password')
         page.locator('#passwordForm button[type=submit]').click()
         page.locator('#shell').wait_for(state='visible')
+        expect(page.locator('.sidebar-footer #sidebarVersion')).to_have_text('v' + current_version)
+        expect(page.locator('.sidebar-footer #versionStatus')).to_have_text('업데이트 가능 (v99.0.0)')
+        assert page.locator('main #versionStatus').count() == 0
         page.locator('#connectOpen').click()
         page.locator('#connectForm input[name=host]').fill('127.0.0.1')
         page.locator('#connectForm input[name=port]').fill(str(ftp_port))
@@ -227,7 +234,11 @@ try:
         # Mobile checkbox selection and reverse move.
         mobile = browser.new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,storage_state=context.storage_state())
         phone = mobile.new_page(); phone.on('pageerror',lambda err:errors.append(str(err)))
+        phone.route('**/api/version', lambda route: route.fulfill(json={
+            'current_version': current_version, 'latest_version': current_version, 'status': 'latest'}))
         phone.goto(url); phone.locator('#shell').wait_for(state='visible')
+        expect(phone.locator('.sidebar-footer #versionStatus')).to_have_text('최신 버전')
+        expect(phone.locator('.sidebar-footer #versionStatus')).to_be_visible()
         phone.locator('[data-side=nas] .selection-mode').click()
         phone.locator('[data-side=nas] .file-row[data-path="/업로드"] .file-name').click()
         assert phone.locator('[data-side=nas] .file-row.selected').count() == 1
