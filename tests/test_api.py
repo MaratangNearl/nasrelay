@@ -211,12 +211,35 @@ def test_stats_retention_and_cancel_disconnect(client, environment, monkeypatch)
 
 def test_release_check_cached(client, monkeypatch):
     import httpx
+    from types import SimpleNamespace
+    from app import __version__
+
     calls = []
+    clock = SimpleNamespace(monotonic=lambda: 0)
+    latest = f'v{__version__}'
     def response(url, **kwargs):
         calls.append(url)
-        return httpx.Response(200, json={'tag_name': 'v99.0.0'}, request=httpx.Request('GET', url))
+        assert kwargs['headers']['Cache-Control'] == 'no-cache'
+        return httpx.Response(200, json={'tag_name': latest}, request=httpx.Request('GET', url))
+
     login(client)
+    monkeypatch.setattr('app.main.time', clock)
     monkeypatch.setattr('app.main.httpx.get', response)
-    for _ in range(2):
-        assert client.get('/api/version').json()['status'] == 'update_available'
+
+    assert client.get('/api/version').json()['status'] == 'latest'
+    latest = 'v99.0.0'
+    clock.monotonic = lambda: 119
+    assert client.get('/api/version').json()['status'] == 'latest'
     assert len(calls) == 1
+
+    # A page reload must discover a newly published release before the cache expires.
+    result = client.get('/api/version?refresh=true').json()
+    assert result['status'] == 'update_available'
+    assert result['latest_version'] == '99.0.0'
+    assert len(calls) == 2
+
+    # An open page discovers the following release during periodic polling.
+    latest = 'v99.0.1'
+    clock.monotonic = lambda: 239
+    assert client.get('/api/version').json()['latest_version'] == '99.0.1'
+    assert len(calls) == 3

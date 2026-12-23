@@ -55,7 +55,7 @@ try:
         context = browser.new_context(viewport={'width':1440,'height':1100})
         page = context.new_page()
         page.on('pageerror',lambda err:errors.append(str(err)))
-        page.route('**/api/version', lambda route: route.fulfill(json={
+        page.route('**/api/version*', lambda route: route.fulfill(json={
             'current_version': current_version, 'latest_version': '99.0.0', 'status': 'update_available'}))
         page.goto(url)
         page.locator('#loginDialog').wait_for(state='visible')
@@ -234,7 +234,7 @@ try:
         # Mobile checkbox selection and reverse move.
         mobile = browser.new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,storage_state=context.storage_state())
         phone = mobile.new_page(); phone.on('pageerror',lambda err:errors.append(str(err)))
-        phone.route('**/api/version', lambda route: route.fulfill(json={
+        phone.route('**/api/version*', lambda route: route.fulfill(json={
             'current_version': current_version, 'latest_version': current_version, 'status': 'latest'}))
         phone.goto(url); phone.locator('#shell').wait_for(state='visible')
         expect(phone.locator('.sidebar-footer #versionStatus')).to_have_text('최신 버전')

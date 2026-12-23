@@ -163,7 +163,7 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
     connection_lock = threading.RLock()
     version_lock = threading.Lock()
     version_cache = {}
-    version_checked = -3600.0
+    version_checked = None
 
     @asynccontextmanager
     async def lifespan(app):
@@ -358,13 +358,17 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
                     "jobs": [public_job(j, app.state.store.transfer_rates) for j in app.state.store.jobs()]}
 
     @app.get("/api/version", dependencies=[Depends(auth)])
-    def version_info():
+    def version_info(refresh: bool = False):
         nonlocal version_checked, version_cache
         with version_lock:
-            if time.monotonic() - version_checked >= 3600:
+            if refresh or version_checked is None or time.monotonic() - version_checked >= 120:
                 result = {"current_version": __version__, "status": "unknown", "latest_version": None}
                 try:
-                    response = httpx.get("https://api.github.com/repos/MaratangNearl/nasrelay/releases/latest", timeout=5)
+                    response = httpx.get(
+                        "https://api.github.com/repos/MaratangNearl/nasrelay/releases/latest",
+                        headers={"Cache-Control": "no-cache"},
+                        timeout=5,
+                    )
                     response.raise_for_status()
                     tag = response.json()["tag_name"].removeprefix("v")
                     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", tag):
@@ -373,7 +377,7 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
                     pass
                 version_cache = result
-                version_checked = time.monotonic() if result["status"] != "unknown" else time.monotonic() - 3300
+                version_checked = time.monotonic()
             return version_cache
 
     @app.get("/api/stats")

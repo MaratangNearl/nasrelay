@@ -804,16 +804,19 @@ $('#installApp').addEventListener('click',async () => {
 window.addEventListener('appinstalled',() => { $('#installApp').hidden = true; installPrompt = null; });
 
 async function checkVersion() {
-  versionCheckAt = Date.now() + 300000;
+  const firstCheck = versionCheckAt === 0;
+  versionCheckAt = Infinity;
   $('#sidebarVersion').textContent = 'v' + state.version;
   try {
-    const info = await api('/version');
+    const info = await api(firstCheck ? '/version?refresh=true' : '/version');
     const label = info.status === 'update_available' ? `업데이트 가능 (v${info.latest_version})` : info.status === 'latest' ? '최신 버전' : '업데이트 확인 실패';
     $('#versionStatus').textContent = label;
     $('#versionStatus').dataset.status = info.status;
   } catch (_) {
     $('#versionStatus').textContent = '업데이트 확인 실패';
     $('#versionStatus').dataset.status = 'unknown';
+  } finally {
+    versionCheckAt = Date.now() + 120000;
   }
 }
 $('#historyRetentionOpen').addEventListener('click', async () => {
