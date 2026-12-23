@@ -37,3 +37,5 @@
 .job-status.waiting_conflicts{background:#faf1df;color:#a68a4a}
 .install-app{margin-bottom:12px}
 @media(pointer:coarse){.explorer:not(.selecting) .file-row>input,.explorer:not(.selecting) .select-all{visibility:hidden}.explorer.selecting .file-row{min-height:48px;cursor:pointer}.explorer.selecting .file-row>input{pointer-events:none}}
+
+#versionStatus{color:inherit;text-decoration:underline;font-size:11px}.job-actions{flex-wrap:wrap}

@@ -1,4 +1,6 @@
 """Durable settings, encrypted server profiles, and transfer queue."""
+import calendar
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import sqlite3
@@ -114,6 +116,30 @@ class Store:
                     and (ids is None or j["id"] in ids)]
             self.db.executemany("DELETE FROM jobs WHERE id=?", [(j["id"],) for j in jobs])
             return len(jobs)
+
+    def expire_history(self, current=None):
+        with self.lock:
+            policy = self.get("history_retention", {})
+            if not policy.get("enabled"):
+                return 0
+            current = current or datetime.now(timezone.utc)
+            amount, unit = policy["amount"], policy["unit"]
+            ids = []
+            for job in self.jobs():
+                if not job.get("finished_at") or job["status"] not in ("succeeded", "failed", "cancelled"):
+                    continue
+                finished = datetime.fromisoformat(job["finished_at"])
+                if unit == "day":
+                    expires = finished + timedelta(days=amount)
+                else:
+                    year, month = divmod(finished.year * 12 + finished.month - 1 + amount * (12 if unit == "year" else 1), 12)
+                    if year > 9999:
+                        continue
+                    month += 1
+                    expires = finished.replace(year=year, month=month, day=min(finished.day, calendar.monthrange(year, month)[1]))
+                if expires <= current:
+                    ids.append(job["id"])
+            return self.delete_history(ids)
 
     def close(self):
         self.db.close()

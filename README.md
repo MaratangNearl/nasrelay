@@ -2,9 +2,9 @@
 
 NAS에서 실행하는 양방향 FTP·SFTP·WebDAV 파일 전송 Docker 애플리케이션입니다. 스마트폰의 웹 UI에서 작업을 등록하면 NAS가 전송하며 **브라우저를 닫아도 작업은 계속됩니다.** 텔레그램으로 결과 알림과 `/status` 조회를 지원합니다.
 
-- 버전: **1.3.0**
+- 버전: **1.4.0**
 - 이미지: `ghcr.io/maratangnearl/nasrelay:latest`
-- 고정 버전: `ghcr.io/maratangnearl/nasrelay:1.3.0`
+- 고정 버전: `ghcr.io/maratangnearl/nasrelay:1.4.0`
 - 플랫폼: `linux/amd64`, `linux/arm64`
 
 ## 주요 기능
@@ -186,7 +186,7 @@ docker compose pull
 docker compose up -d
 ```
 
-`latest`는 안정 버전 태그에서 발행됩니다. 버전을 고정하려면 `compose.yaml`의 이미지 태그를 `1.3.0`으로 바꿉니다. `main` 개발 빌드는 `edge` 태그로 게시됩니다.
+`latest`는 안정 버전 태그에서 발행됩니다. 버전을 고정하려면 `compose.yaml`의 이미지 태그를 `1.4.0`으로 바꿉니다. `main` 개발 빌드는 `edge` 태그로 게시됩니다.
 
 ### 이전 다운로드 파일이 SFTPGo에서 열리지 않는 경우
 
@@ -244,15 +244,15 @@ python scripts/browser_smoke.py
 워크플로는 테스트 후 `amd64`와 `arm64` 이미지를 빌드합니다. 저장소의 `GITHUB_TOKEN`과 `packages: write` 권한을 사용하며 별도 레지스트리 비밀번호를 저장하지 않습니다.
 
 - `main` push: `ghcr.io/maratangnearl/nasrelay:edge`
-- `v1.3.0` 태그 push: `:1.3.0`, `:1.3`, `:latest`
+- `v1.4.0` 태그 push: `:1.4.0`, `:1.4`, `:latest`
 - Pull request: 테스트와 이미지 빌드만 실행, 레지스트리 push 없음
 - 시험판 버전의 semver 태그는 `latest`로 승격하지 않음
 
 다음 버전은 `app/__init__.py`, Dockerfile, 웹 UI, README와 워크플로의 컨테이너 검사 버전을 함께 수정하고 테스트한 뒤 태그를 생성합니다. 태그 빌드의 이미지 게시와 컨테이너 검사가 성공하면 변경 사항과 업데이트 방법을 담은 GitHub Release를 발행합니다.
 
 ```bash
-git tag v1.3.0
-git push origin main v1.3.0
+git tag v1.4.0
+git push origin main v1.4.0
 ```
 
 ## 구조 및 향후 계획
@@ -282,3 +282,35 @@ tests/               FTP·SFTP·WebDAV 및 프로필 통합 테스트
 - 전송 기록의 선택 삭제와 전체 삭제는 완료 파일 수 및 용량 합계에 반영됩니다.
 - 전송 확인 화면에서 성공 후 해당 서버의 자동 연결 해제를 설정할 수 있습니다.
 - 텔레그램 명령: /history, /deletehistory [ID 목록 또는 all], /conflicts [ID] [페이지], /resolve [ID] [all/none/번호,번호], /disconnectafter [ID] [on/off]. /resolve에서 지정한 파일 번호는 덮어쓰고 나머지는 건너뜁니다.
+
+### 전송 기록과 업데이트
+
+완료 기록 보기에서 **자동 삭제 설정**을 열어 종료된 기록의 보관 기간을 일, 개월, 년 단위로 지정할 수 있습니다. 기본값은 자동 삭제 사용 안 함입니다. 앱 하단의 버전 표시는 GitHub 최신 공개 릴리스를 조회하고 업데이트 가능 여부를 표시합니다. Docker 환경에서 업데이트하려면 기존 설치 디렉터리에서 `docker compose pull && docker compose up -d`를 실행하세요.
+
+전송 확인에서 자동 연결 해제를 선택했더라도 작업 카드의 **자동 연결 해제 취소** 버튼으로 해제 예약을 취소할 수 있습니다. 전송은 계속 진행됩니다. 서버 프로필의 자동 재연결 설정을 사용하면 일시적인 연결 오류 시 최대 두 번 재연결하며, 완료된 파일은 유지됩니다. FTP/SFTP는 서버가 지원할 경우 부분 파일부터 이어서 전송하고, WebDAV 다운로드는 HTTP Range를 지원하면 이어받습니다. 일반 WebDAV PUT 업로드는 실패한 파일 처음부터 재시도합니다.
+
+### Homepage 연동
+
+`.env`에 임의의 충분히 긴 `NASRELAY_API_KEY` 값을 설정하고 `docker compose up -d`로 컨테이너를 다시 생성하세요. 읽기 전용 `GET /api/stats`는 `X-API-Key` 헤더를 사용합니다. 진행 중 파일 수는 계획이 완료된 비종료 작업의 남은 파일 수이며, 완료 파일 수는 보관된 기록 및 진행 작업에서 성공적으로 완료한 파일 수입니다.
+
+Homepage의 `services.yaml` 예시
+
+```yaml
+- NAS:
+    - nasrelay:
+        href: http://nas-ip:8080
+        widget:
+          type: customapi
+          url: http://nas-ip:8080/api/stats
+          headers:
+            X-API-Key: "{{HOMEPAGE_VAR_NASRELAY_API_KEY}}"
+          mappings:
+            - field: in_progress_files
+              label: 진행 중
+              format: number
+            - field: completed_files
+              label: 완료
+              format: number
+```
+
+Homepage 컨테이너에 `HOMEPAGE_VAR_NASRELAY_API_KEY` 환경 변수를 동일한 값으로 설정하세요.

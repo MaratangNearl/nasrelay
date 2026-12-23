@@ -14,7 +14,7 @@ from .file_dates import creation_time
 
 
 class RetryableTransferError(Exception):
-    """A read failed temporarily; discard its partial file before retrying."""
+    """A transfer failed temporarily and can be retried after reconnecting."""
 
 
 def create_remote(profile):
@@ -254,13 +254,13 @@ class FTPStorage(Storage):
     def rmdir(self, path):
         self.ftp.rmd(self.remote(path))
 
-    def download(self, path, callback):
+    def download(self, path, callback, offset=0):
         self.cwd(posixpath.dirname(clean_path(path)))
-        self.ftp.retrbinary("RETR " + self.remote(path), callback, blocksize=256 * 1024)
+        self.ftp.retrbinary("RETR " + self.remote(path), callback, blocksize=256 * 1024, rest=offset or None)
 
-    def upload(self, path, file, callback):
+    def upload(self, path, file, callback, offset=0):
         self.cwd(posixpath.dirname(clean_path(path)))
-        self.ftp.storbinary("STOR " + self.remote(path), file, blocksize=256 * 1024, callback=callback)
+        self.ftp.storbinary("STOR " + self.remote(path), file, blocksize=256 * 1024, callback=callback, rest=offset or None)
 
     def rename(self, source, destination, overwrite=False):
         self.cwd(posixpath.dirname(clean_path(destination)))

@@ -1,4 +1,7 @@
 import logging
+from ftplib import error_temp, error_perm
+import httpx
+from paramiko import SSHException
 import os
 import posixpath
 import threading
@@ -10,6 +13,7 @@ from datetime import datetime, timezone
 from .storage import create_remote, NAS, RetryableTransferError, clean_path, join
 
 log = logging.getLogger(__name__)
+RECONNECT_ERRORS = (RetryableTransferError, ConnectionError, TimeoutError, EOFError, error_temp, httpx.TransportError, SSHException)
 TERMINAL = {"succeeded", "failed", "cancelled"}
 
 
@@ -220,7 +224,14 @@ class TransferWorker:
             self.wake.set()
 
     def run(self):
+        next_cleanup = 0
         while True:
+            if time.monotonic() >= next_cleanup:
+                try:
+                    self.store.expire_history()
+                except Exception:
+                    log.exception("History expiration failed")
+                next_cleanup = time.monotonic() + 60
             with self.active_lock:
                 self.active = {key: item for key, item in self.active.items() if item[0].is_alive()}
                 if self.stop.is_set() and not self.active:
@@ -286,7 +297,9 @@ class TransferWorker:
                     return
                 self.checkpoint(job_id)
                 self.store.patch(job_id, status="planning" if not job["planned"] else "running")
-            remote = create_remote(self.store.unseal(job["profile"]))
+            profile = self.store.unseal(job["profile"])
+            reconnect = profile.get("auto_reconnect", True)
+            remote = create_remote(profile)
             source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
             if not job["planned"]:
                 job = self.plan(job, source)
@@ -311,31 +324,45 @@ class TransferWorker:
                     continue
                 self.store.patch(job_id, current_file=item["source"])
                 try:
-                    for attempt in range(3):
+                    for attempt in range(3 if reconnect else 1):
                         try:
-                            self.transfer(job, index, source, destination, remote)
+                            if attempt:
+                                self.checkpoint(job_id)
+                                self.stop.wait(0.5 * attempt)
+                                self.checkpoint(job_id)
+                                remote = create_remote(profile)
+                                source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
+                            self.store.patch(job_id, current_file=item["source"])
+                            self.transfer(job, index, source, destination, remote, preserve_partial=reconnect and attempt < 2)
                             break
-                        except RetryableTransferError:
-                            if attempt == 2:
+                        except RECONNECT_ERRORS:
+                            if not reconnect or attempt == 2:
                                 raise
-                            self.checkpoint(job_id)
-                            remote.close()
-                            self.stop.wait(0.5 * (attempt + 1))
-                            self.checkpoint(job_id)
-                            remote = create_remote(self.store.unseal(job["profile"]))
-                            source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
+                            with suppress(Exception):
+                                remote.close()
+                            self.store.patch(job_id, current_file=f"{item['source']} · 서버 재연결 중")
                 except ConflictPending:
                     if self.find_conflicts(job, destination):
                         return
                     self.store.patch(job_id, status="queued", current_file="")
                     return
                 except Interrupted:
+                    if item.pop("resume_partial", False):
+                        with suppress(Exception):
+                            destination.remove(join(posixpath.dirname(item["target"]), f".ftn-{job_id}-{index}.part"))
                     raise
                 except Exception as exc:
+                    if item["phase"] == "pending":
+                        with suppress(Exception):
+                            destination.remove(join(posixpath.dirname(item["target"]), f".ftn-{job_id}-{index}.part"))
+                    item.pop("resume_partial", None)
                     item["error"] = str(exc)[:600]
                     self.store.patch(job_id, files=job["files"])
+                    if not reconnect and isinstance(exc, RECONNECT_ERRORS):
+                        raise
                     # A data connection error may invalidate the control connection.
-                    remote.close()
+                    with suppress(Exception):
+                        remote.close()
                     remote = create_remote(self.store.unseal(job["profile"]))
                     source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
             errors = [f"{f['source']}: {f['error']}" for f in job["files"] if f.get("error")]
@@ -383,7 +410,7 @@ class TransferWorker:
             if remote:
                 remote.close()
 
-    def transfer(self, job, index, source, destination, remote):
+    def transfer(self, job, index, source, destination, remote, preserve_partial=False):
         item = job["files"][index]
         job_id = job["id"]
         temp = join(posixpath.dirname(item["target"]), f".ftn-{job_id}-{index}.part")
@@ -403,8 +430,13 @@ class TransferWorker:
                     raise ConflictPending()
                 raise FileExistsError(f"대상 파일이 이미 있습니다: {item['target']}")
             base = sum(stored_size(f) for f in job["files"] if f["phase"] in ("done", "copied", "staged"))
-            transferred, last = 0, 0.0
-            self.store.patch(job_id, transferred_bytes=base)
+            offset = 0
+            if item.pop("resume_partial", False) and destination.exists(temp):
+                size = destination.stat(temp)["size"]
+                if 0 < size < item["size"]:
+                    offset = size
+            transferred, last = offset, 0.0
+            self.store.patch(job_id, transferred_bytes=base + offset)
 
             def progress(data):
                 nonlocal transferred, last
@@ -418,17 +450,35 @@ class TransferWorker:
             try:
                 content_length = None
                 if direction == "download":
-                    fd, item['destination_mode'] = self.nas.create_download_temp(temp)
+                    if offset:
+                        fd = os.open(self.nas.local(temp), os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+                    else:
+                        fd, item['destination_mode'] = self.nas.create_download_temp(temp)
                     with os.fdopen(fd, "wb") as output:
                         def receive(data):
                             output.write(data)
                             progress(data)
-                        content_length = remote.download(item["source"], receive)
+                        if offset and job.get("protocol") == "webdav":
+                            def reset():
+                                nonlocal transferred
+                                output.seek(0)
+                                output.truncate()
+                                transferred = 0
+                                self.store.patch(job_id, transferred_bytes=base)
+                            content_length = remote.download(item["source"], receive, offset=offset, reset=reset)
+                        elif offset:
+                            content_length = remote.download(item["source"], receive, offset=offset)
+                        else:
+                            content_length = remote.download(item["source"], receive)
                         output.flush()
                         os.fsync(output.fileno())
                 else:
                     with self.nas.local(item["source"]).open("rb") as input_file:
-                        remote.upload(temp, input_file, progress)
+                        if offset:
+                            input_file.seek(offset)
+                            remote.upload(temp, input_file, progress, offset=offset)
+                        else:
+                            remote.upload(temp, input_file, progress)
                 saved_bytes = destination.stat(temp)["size"]
                 mismatch = saved_bytes != item["size"] or transferred != item["size"]
                 if mismatch and not (direction == "download" and job.get("protocol") == "webdav"
@@ -441,9 +491,14 @@ class TransferWorker:
                 item["phase"] = "staged"
                 save()  # Durable before publication; recovery can identify a completed rename.
                 self.store.patch(job_id, transferred_bytes=base + transferred)
-            except BaseException:
-                with suppress(Exception):
-                    destination.remove(temp)
+            except BaseException as exc:
+                if preserve_partial and isinstance(exc, RECONNECT_ERRORS) and (direction == "download" or job.get("protocol") in ("ftp", "sftp")):
+                    item["resume_partial"] = True
+                else:
+                    with suppress(Exception):
+                        destination.remove(temp)
+                if offset and isinstance(exc, error_perm):
+                    raise RetryableTransferError("서버가 부분 전송을 지원하지 않아 현재 파일을 다시 전송합니다.") from exc
                 raise
 
         target_size = stored_size(item) if job["mode"] == "copy" else item["size"]

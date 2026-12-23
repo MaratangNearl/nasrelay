@@ -209,3 +209,26 @@ def test_confirmed_conflict_choices_preserve_skipped_moves(environment, directio
     assert not (source / 'overwrite').exists()
     assert (target / 'skip').read_bytes() == b'old'
     assert (source / 'skip').read_bytes() == b'new file'
+
+
+def test_reconnect_resumes_ftp_download(environment, monkeypatch):
+    from app.storage import FTPStorage
+    env = environment
+    payload = b'0123456789' * 100000
+    (env['remote'] / 'resume.bin').write_bytes(payload)
+    original = FTPStorage.download
+    offsets = []
+    def interrupted(self, path, callback, offset=0):
+        offsets.append(offset)
+        if len(offsets) == 1:
+            def fail(data):
+                callback(data)
+                raise ConnectionResetError('connection lost')
+            return original(self, path, fail)
+        return original(self, path, callback, offset=offset)
+    monkeypatch.setattr(FTPStorage, 'download', interrupted)
+    job_id = env['worker'].submit(env['profile'], 'download', 'copy', ['/resume.bin'], '/')['id']
+    env['worker'].execute(env['store'].job(job_id))
+    assert env['store'].job(job_id)['status'] == 'succeeded'
+    assert offsets[0] == 0 and offsets[1] > 0
+    assert (env['nas'] / 'resume.bin').read_bytes() == payload

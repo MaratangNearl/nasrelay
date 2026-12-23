@@ -187,3 +187,36 @@ def test_history_deletion_and_auto_disconnect(client, environment):
     assert client.post(f"/api/jobs/{second['id']}/cancel").status_code == 200
     assert client.request('DELETE', '/api/history', json={'ids': None}).json()['deleted'] == 1
     assert client.get('/api/state').json()['jobs'] == []
+
+
+def test_stats_retention_and_cancel_disconnect(client, environment, monkeypatch):
+    from datetime import datetime, timezone
+    monkeypatch.setenv('NASRELAY_API_KEY', 'homepage-test-key')
+    assert client.get('/api/stats').status_code == 401
+    assert client.get('/api/stats', headers={'X-API-Key': 'homepage-test-key'}).json() == {
+        'in_progress_files': 0, 'completed_files': 0}
+    login(client)
+    assert client.post('/api/connection', json=environment['profile']).status_code == 200
+    job_id = client.post('/api/jobs', json={'direction': 'download', 'sources': ['/file'], 'auto_disconnect': True}).json()['id']
+    store = client.app.state.store
+    store.patch(job_id, total_files=3, completed_files=1)
+    assert client.get('/api/stats').json() == {'in_progress_files': 2, 'completed_files': 1}
+    assert client.post(f'/api/jobs/{job_id}/cancel-auto-disconnect').json()['auto_disconnect'] is False
+    assert client.get(f'/api/jobs/{job_id}').json()['status'] == 'queued'
+    assert client.put('/api/history/retention', json={'enabled': True, 'amount': 1, 'unit': 'month'}).status_code == 200
+    store.patch(job_id, status='succeeded', finished_at='2024-01-31T12:00:00+00:00')
+    assert store.expire_history(datetime(2024, 2, 29, 12, tzinfo=timezone.utc)) == 1
+    assert client.get('/api/stats').json() == {'in_progress_files': 0, 'completed_files': 0}
+
+
+def test_release_check_cached(client, monkeypatch):
+    import httpx
+    calls = []
+    def response(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(200, json={'tag_name': 'v99.0.0'}, request=httpx.Request('GET', url))
+    login(client)
+    monkeypatch.setattr('app.main.httpx.get', response)
+    for _ in range(2):
+        assert client.get('/api/version').json()['status'] == 'update_available'
+    assert len(calls) == 1

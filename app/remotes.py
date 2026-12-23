@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import os
 import posixpath
+import re
 import stat
 from datetime import datetime, timezone
 from urllib.parse import quote, unquote, urlsplit
@@ -111,13 +112,15 @@ class SFTPStorage(Storage):
     def rmdir(self, path):
         self.sftp.rmdir(self.remote(path))
 
-    def download(self, path, callback):
+    def download(self, path, callback, offset=0):
         with self.sftp.open(self.remote(path), 'rb') as source:
+            source.seek(offset)
             while data := source.read(BLOCK_SIZE):
                 callback(data)
 
-    def upload(self, path, file, callback):
-        with self.sftp.open(self.remote(path), 'wb') as target:
+    def upload(self, path, file, callback, offset=0):
+        with self.sftp.open(self.remote(path), 'r+b' if offset else 'wb') as target:
+            target.seek(offset)
             while data := file.read(BLOCK_SIZE):
                 target.write(data)
                 callback(data)
@@ -286,17 +289,30 @@ class WebDAVStorage(Storage):
             raise ValueError('비어 있지 않은 원본 폴더를 보존합니다.')
         self.request('DELETE', path)
 
-    def download(self, path, callback):
+    def download(self, path, callback, offset=0, reset=None):
         # Cloud WebDAV servers may redirect GET to a signed CDN URL. HTTPX
         # strips Authorization on cross-origin redirects; other DAV methods
         # continue to use the client's no-redirect default.
+        headers = {'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'}
+        if offset:
+            headers['Range'] = f'bytes={offset}-'
         try:
             with self.client.stream('GET', self.url(path),
-                                    headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'},
+                                    headers=headers,
                                     follow_redirects=True) as response:
                 if response.status_code in (404, 410) or (response.history and response.status_code == 403):
                     raise RetryableTransferError(f'WebDAV 다운로드 주소를 다시 확인해야 합니다 (HTTP {response.status_code})')
                 self.check(response)
+                if offset:
+                    if response.status_code == 200:
+                        reset()
+                    else:
+                        content_range = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('content-range', ''))
+                        if (response.status_code != 206 or not content_range
+                                or int(content_range[1]) != offset
+                                or int(content_range[2]) + 1 != int(content_range[3])
+                                or response.headers.get('content-encoding', 'identity').lower() != 'identity'):
+                            raise ValueError('WebDAV 부분 응답 범위가 올바르지 않습니다.')
                 for chunk in response.iter_bytes(chunk_size=BLOCK_SIZE):
                     callback(chunk)
                 # Only a full, unencoded response can verify the bytes written by

@@ -6,6 +6,7 @@ const icon = name => `<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const terminal = status => ['succeeded','failed','cancelled'].includes(status);
 let state = {connected:false,jobs:[],telegram:{},profile:null,profiles:[]};
 let loggedIn = false;
+let versionCheckAt = 0;
 let refreshInFlight = null;
 let pendingTransfer = null;
 let folderSide = null;
@@ -166,7 +167,7 @@ function openConnect() {
 async function saveProfile(connect = false) {
   const form = $('#connectForm');
   const body = Object.fromEntries(new FormData(form));
-  body.port = Number(body.port); body.tls = form.elements.tls.checked; body.passive = form.elements.passive.checked;
+  body.port = Number(body.port); body.tls = form.elements.tls.checked; body.passive = form.elements.passive.checked; body.auto_reconnect = form.elements.auto_reconnect.checked;
   const saved = await api(editingProfileId ? `/profiles/${editingProfileId}` : '/profiles', {method:editingProfileId ? 'PUT' : 'POST',body:JSON.stringify(body)});
   editingProfileId = saved.id;
   form.elements.password.value = '';
@@ -207,6 +208,7 @@ function prepareTransfer(side, paths = null) {
   $('#transferTitle').textContent = moving ? '파일 이동 확인' : '파일 복사 확인';
   $('#transferSummary').innerHTML = `<strong>${side === 'ftp' ? `${escapeHTML(state.profile.name)} → NAS` : `NAS → ${escapeHTML(state.profile.name)}`} · ${moving ? '이동' : '복사'}</strong><br>선택한 항목: ${selected.length.toLocaleString()}개 (폴더 내부 포함)<br>대상 폴더: <strong>${escapeHTML(pendingTransfer.destination)}</strong><ul>${selected.map(path => `<li>${escapeHTML(path)}</li>`).join('')}</ul>`;
   $('#transferWarning').textContent = moving ? '이동 작업은 전송 및 크기 검증이 끝난 파일의 원본을 삭제합니다. 같은 이름의 대상 파일은 개별 확인하며 건너뛰면 원본을 보존합니다.' : '원본은 유지됩니다. 같은 이름의 대상 파일은 덮어쓰기 또는 건너뛰기를 확인합니다. 작업은 브라우저를 닫아도 계속됩니다.';
+  $('#autoDisconnect').checked = false;
   showDialog('#transferDialog');
 }
 
@@ -442,7 +444,7 @@ function renderJobs() {
     return;
   }
   const labels = {queued:'대기 중',planning:'파일 확인 중',running:'전송 중',paused:'일시정지',waiting_conflicts:'중복 확인 대기',succeeded:'전송 완료',failed:'실패',cancelled:'취소됨'};
-  const markup = jobs.map(job => `<article class="job-card" data-job="${job.id}"><div class="job-heading">${showHistory && terminal(job.status) ? `<input type="checkbox" class="history-check" aria-label="기록 선택" ${historySelected.has(job.id) ? 'checked' : ''}>` : ''}${icon(job.status === 'succeeded' ? 'check' : 'transfer')}<div class="job-title"><strong>${escapeHTML(job.direction === 'download' ? `${job.profile_name || '원격 서버'} → NAS` : `NAS → ${job.profile_name || '원격 서버'}`)} · ${job.mode === 'move' ? '이동' : '복사'} · ${escapeHTML(job.sources[0]?.split('/').pop())}${job.sources.length > 1 ? ` 외 ${job.sources.length-1}개` : ''}</strong><small>${escapeHTML((job.protocol || 'ftp').toUpperCase())} · ${escapeHTML(job.destination)} · ${new Date(job.created_at).toLocaleString('ko-KR')} · #${job.id.slice(0,8)}</small></div><span class="job-status ${job.status}">${job.pause_requested && job.status !== 'paused' ? '일시정지 요청 중' : labels[job.status]}</span></div><div class="job-progress"><progress max="100" value="${job.progress}" aria-label="작업 진행률"></progress><span>${job.progress}%</span></div><div class="job-meta"><span title="${escapeHTML(job.current_file)}">${job.completed_files}/${job.total_files}개${job.skipped_files ? ` · 건너뜀 ${job.skipped_files}개` : ''} · ${formatSize(job.transferred_bytes)} / ${formatSize(job.total_bytes)}${job.current_file ? ` · ${escapeHTML(job.current_file)}` : ''}</span><span class="job-speed" title="최근 5초간 전송량으로 계산한 현재 속도">${formatSize(job.speed_bytes_per_second)}/s</span><div class="job-actions">${job.status === 'waiting_conflicts' ? '<button data-action="conflicts">중복 파일 확인</button><button data-action="cancel">작업 취소</button>' : !terminal(job.status) ? `<button data-action="${job.status === 'paused' || job.pause_requested ? 'resume' : 'pause'}" ${job.cancel_requested ? 'disabled' : ''}>${job.status === 'paused' || job.pause_requested ? '재개' : '일시정지'}</button><button data-action="cancel" ${job.cancel_requested ? 'disabled' : ''}>${job.cancel_requested ? '취소 요청됨' : '작업 취소'}</button>` : ['failed','cancelled'].includes(job.status) ? '<button data-action="retry">재시도</button>' : ''}</div></div>${job.error ? `<p class="job-error">${escapeHTML(job.error)}</p>` : ''}${job.warnings?.length ? `<p class="job-error">${escapeHTML(job.warnings.join('\n'))}</p>` : ''}</article>`).join('');
+  const markup = jobs.map(job => `<article class="job-card" data-job="${job.id}"><div class="job-heading">${showHistory && terminal(job.status) ? `<input type="checkbox" class="history-check" aria-label="기록 선택" ${historySelected.has(job.id) ? 'checked' : ''}>` : ''}${icon(job.status === 'succeeded' ? 'check' : 'transfer')}<div class="job-title"><strong>${escapeHTML(job.direction === 'download' ? `${job.profile_name || '원격 서버'} → NAS` : `NAS → ${job.profile_name || '원격 서버'}`)} · ${job.mode === 'move' ? '이동' : '복사'} · ${escapeHTML(job.sources[0]?.split('/').pop())}${job.sources.length > 1 ? ` 외 ${job.sources.length-1}개` : ''}</strong><small>${escapeHTML((job.protocol || 'ftp').toUpperCase())} · ${escapeHTML(job.destination)} · ${new Date(job.created_at).toLocaleString('ko-KR')} · #${job.id.slice(0,8)}</small></div><span class="job-status ${job.status}">${job.pause_requested && job.status !== 'paused' ? '일시정지 요청 중' : labels[job.status]}</span></div><div class="job-progress"><progress max="100" value="${job.progress}" aria-label="작업 진행률"></progress><span>${job.progress}%</span></div><div class="job-meta"><span title="${escapeHTML(job.current_file)}">${job.completed_files}/${job.total_files}개${job.skipped_files ? ` · 건너뜀 ${job.skipped_files}개` : ''} · ${formatSize(job.transferred_bytes)} / ${formatSize(job.total_bytes)}${job.current_file ? ` · ${escapeHTML(job.current_file)}` : ''}</span><span class="job-speed" title="최근 5초간 전송량으로 계산한 현재 속도">${formatSize(job.speed_bytes_per_second)}/s</span><div class="job-actions">${job.auto_disconnect && !terminal(job.status) ? '<button data-action="cancel-auto-disconnect">자동 연결 해제 취소</button>' : ''}${job.status === 'waiting_conflicts' ? '<button data-action="conflicts">중복 파일 확인</button><button data-action="cancel">작업 취소</button>' : !terminal(job.status) ? `<button data-action="${job.status === 'paused' || job.pause_requested ? 'resume' : 'pause'}" ${job.cancel_requested ? 'disabled' : ''}>${job.status === 'paused' || job.pause_requested ? '재개' : '일시정지'}</button><button data-action="cancel" ${job.cancel_requested ? 'disabled' : ''}>${job.cancel_requested ? '취소 요청됨' : '작업 취소'}</button>` : ['failed','cancelled'].includes(job.status) ? '<button data-action="retry">재시도</button>' : ''}</div></div>${job.error ? `<p class="job-error">${escapeHTML(job.error)}</p>` : ''}${job.warnings?.length ? `<p class="job-error">${escapeHTML(job.warnings.join('\n'))}</p>` : ''}</article>`).join('');
   if (lastJobMarkup !== markup) {
     $('#jobList').innerHTML = markup;
     lastJobMarkup = markup;
@@ -470,6 +472,7 @@ async function performRefresh(initial = false) {
     $('#loginDialog').hidden = true;
     $('#shell').hidden = false;
     updateConnection();
+    if (state.version && Date.now() >= versionCheckAt) checkVersion();
     $('#telegramDot').classList.toggle('on',state.telegram.enabled);
     renderJobs();
     if ($('#conflictsDialog').open && !state.jobs.some(job => job.id === conflictJob?.id && job.status === 'waiting_conflicts')) $('#conflictsDialog').close();
@@ -799,3 +802,36 @@ $('#installApp').addEventListener('click',async () => {
   installPrompt = null; $('#installApp').hidden = true;
 });
 window.addEventListener('appinstalled',() => { $('#installApp').hidden = true; installPrompt = null; });
+
+async function checkVersion() {
+  versionCheckAt = Date.now() + 300000;
+  $('#sidebarVersion').textContent = 'v' + state.version;
+  try {
+    const info = await api('/version');
+    const label = info.status === 'update_available' ? `업데이트 가능 (v${info.latest_version})` : info.status === 'latest' ? '최신 버전' : '업데이트 확인 실패';
+    $('#versionStatus').textContent = `v${info.current_version} · ${label}`;
+  } catch (_) {
+    $('#versionStatus').textContent = `v${state.version} · 업데이트 확인 실패`;
+  }
+}
+$('#historyRetentionOpen').addEventListener('click', async () => {
+  try {
+    const policy = await api('/history/retention');
+    const form = $('#historyRetentionForm');
+    form.elements.enabled.checked = policy.enabled;
+    form.elements.amount.value = policy.amount;
+    form.elements.unit.value = policy.unit;
+    showDialog('#historyRetentionDialog');
+  } catch (err) { toast(err.message,true); }
+});
+$('#historyRetentionForm').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  formAction(form, async () => {
+    const policy = {enabled:form.elements.enabled.checked,amount:Number(form.elements.amount.value),unit:form.elements.unit.value};
+    await api('/history/retention',{method:'PUT',body:JSON.stringify(policy)});
+    $('#historyRetentionDialog').close();
+    toast('자동 삭제 설정을 저장했습니다.');
+    await refreshState(false,true);
+  });
+});

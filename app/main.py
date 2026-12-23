@@ -1,5 +1,8 @@
 from contextlib import asynccontextmanager
 import logging
+import hmac
+import time
+import httpx
 import ipaddress
 import os
 import re
@@ -18,7 +21,7 @@ from .storage import create_remote, NAS, clean_path, join
 from .store import Store
 from .security import AuthService
 from .telegram import TelegramBot
-from .worker import TransferWorker, public_job
+from .worker import TransferWorker, public_job, TERMINAL
 
 STATIC = Path(__file__).parent / "static"
 log = logging.getLogger(__name__)
@@ -60,6 +63,7 @@ class Profile(BaseModel):
     base_path: str = Field(default="/", max_length=2048)
     tls: bool = False
     passive: bool = True
+    auto_reconnect: bool = True
     encoding: Literal["utf-8", "cp949", "euc-kr"] = "utf-8"
 
     @model_validator(mode="before")
@@ -118,6 +122,12 @@ class HistoryDelete(BaseModel):
     ids: list[str] | None = None
 
 
+class HistoryRetention(BaseModel):
+    enabled: bool = False
+    amount: int = Field(default=30, ge=1, le=100000)
+    unit: Literal["day", "month", "year"] = "day"
+
+
 class Folder(BaseModel):
     profile_id: str | None = None
     side: Literal["ftp", "nas"]
@@ -151,12 +161,16 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
     password = password if password is not None else os.getenv("APP_PASSWORD", "")
     secure_cookie = os.getenv("COOKIE_SECURE", "false").lower() == "true"
     connection_lock = threading.RLock()
+    version_lock = threading.Lock()
+    version_cache = {}
+    version_checked = -3600.0
 
     @asynccontextmanager
     async def lifespan(app):
         legacy_database = (data_dir / "app.sqlite3").is_file()
         store = Store(data_dir)
         nas = NAS(nas_root)
+        store.expire_history()
         worker = TransferWorker(store, nas_root)
         bot = TelegramBot(store, worker)
         app.state.accounts = AuthService(store, legacy_password=password, legacy_database=legacy_database)
@@ -212,7 +226,7 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
         return app.state.store.profile(profile_id)
 
     def public_profile(selected):
-        return {**{k: v for k, v in selected.items() if k != "password"},
+        return {"auto_reconnect": True, **{k: v for k, v in selected.items() if k != "password"},
                 "has_password": bool(selected.get("password")),
                 "connected": selected["id"] in app.state.connections,
                 "connection_error": app.state.connection_errors.get(selected["id"], "")}
@@ -343,6 +357,48 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
                     "telegram": {"enabled": config["enabled"], "chat_id": config["chat_id"], "has_token": bool(config["token"])},
                     "jobs": [public_job(j, app.state.store.transfer_rates) for j in app.state.store.jobs()]}
 
+    @app.get("/api/version", dependencies=[Depends(auth)])
+    def version_info():
+        nonlocal version_checked, version_cache
+        with version_lock:
+            if time.monotonic() - version_checked >= 3600:
+                result = {"current_version": __version__, "status": "unknown", "latest_version": None}
+                try:
+                    response = httpx.get("https://api.github.com/repos/MaratangNearl/nasrelay/releases/latest", timeout=5)
+                    response.raise_for_status()
+                    tag = response.json()["tag_name"].removeprefix("v")
+                    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", tag):
+                        newer = tuple(map(int, tag.split("."))) > tuple(map(int, __version__.split(".")))
+                        result.update(latest_version=tag, status="update_available" if newer else "latest")
+                except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+                    pass
+                version_cache = result
+                version_checked = time.monotonic() if result["status"] != "unknown" else time.monotonic() - 3300
+            return version_cache
+
+    @app.get("/api/stats")
+    def transfer_stats(request: Request):
+        key = os.getenv("NASRELAY_API_KEY", "")
+        supplied = request.headers.get("X-API-Key", "")
+        if not key or not hmac.compare_digest(key.encode(), supplied.encode()):
+            auth(request)
+        jobs = app.state.store.jobs()
+        return {
+            "in_progress_files": sum(max(0, job["total_files"] - job["completed_files"] -
+                                     sum(item.get("phase") == "skipped" for item in job["files"]))
+                                     for job in jobs if job["status"] not in TERMINAL),
+            "completed_files": sum(job["completed_files"] for job in jobs),
+        }
+
+    @app.get("/api/history/retention", dependencies=[Depends(auth)])
+    def retention():
+        return app.state.store.get("history_retention", HistoryRetention().model_dump())
+
+    @app.put("/api/history/retention", dependencies=[Depends(auth)])
+    def save_retention(body: HistoryRetention):
+        app.state.store.set("history_retention", body.model_dump())
+        return {**body.model_dump(), "deleted": app.state.store.expire_history()}
+
     @app.get("/api/profiles", dependencies=[Depends(auth)])
     def list_profiles():
         with connection_lock:
@@ -363,7 +419,7 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
         with connection_lock:
             old = profile(profile_id)
             selected = dict(values(body, old), id=profile_id)
-            if any(selected.get(k) != old.get(k) for k in selected if k not in ("name", "id")):
+            if any(selected.get(k) != old.get(k) for k in selected if k not in ("name", "id", "auto_reconnect")):
                 app.state.connections.discard(profile_id)
                 app.state.connection_attempts.pop(profile_id, None)
                 app.state.connection_errors.pop(profile_id, None)
@@ -466,6 +522,14 @@ def create_app(data_dir=None, nas_root=None, password=None, start_workers=True):
                                   error="", finished_at=None, notified=False)
         app.state.worker.wake.set()
         return {"ok": True}
+
+    @app.post("/api/jobs/{job_id}/cancel-auto-disconnect", dependencies=[Depends(auth)])
+    def cancel_auto_disconnect(job_id: str):
+        with app.state.store.lock:
+            job = app.state.store.job(job_id)
+            if job["status"] in TERMINAL:
+                raise ValueError("이미 종료된 작업입니다.")
+            return public_job(app.state.store.patch(job_id, auto_disconnect=False), app.state.store.transfer_rates)
 
     @app.post("/api/jobs/{job_id}/{action}", dependencies=[Depends(auth)])
     def control(job_id: str, action: Literal["pause", "resume", "cancel"]):
