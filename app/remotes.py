@@ -16,6 +16,7 @@ from defusedxml import ElementTree
 from .storage import Storage, RetryableTransferError, clean_path, join
 
 BLOCK_SIZE = 256 * 1024
+WEBDAV_DOWNLOAD_TIMEOUT = httpx.Timeout(30, read=10)
 
 
 class FingerprintPolicy(paramiko.MissingHostKeyPolicy):
@@ -294,35 +295,41 @@ class WebDAVStorage(Storage):
         # strips Authorization on cross-origin redirects; other DAV methods
         # continue to use the client's no-redirect default.
         headers = {'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'}
-        if offset:
-            headers['Range'] = f'bytes={offset}-'
+        url = self.url(path)
         try:
-            with self.client.stream('GET', self.url(path),
-                                    headers=headers,
-                                    follow_redirects=True) as response:
-                if response.status_code in (404, 410) or (response.history and response.status_code == 403):
-                    raise RetryableTransferError(f'WebDAV 다운로드 주소를 다시 확인해야 합니다 (HTTP {response.status_code})')
-                self.check(response)
-                if offset:
-                    if response.status_code == 200:
-                        reset()
-                    else:
+            # If the CDN refuses the range, resolve a fresh URL and restart
+            # from byte zero. Keep the partial until a full response arrives.
+            for start in ((offset, 0) if offset else (0,)):
+                request_headers = {**headers, 'Range': f'bytes={start}-'} if start else headers
+                with self.client.stream('GET', url, headers=request_headers, follow_redirects=True,
+                                        timeout=WEBDAV_DOWNLOAD_TIMEOUT) as response:
+                    if response.status_code in (404, 410) or (response.history and response.status_code == 403):
+                        raise RetryableTransferError(f'WebDAV 다운로드 주소를 다시 확인해야 합니다 (HTTP {response.status_code})')
+                    if start and response.status_code == 416:
+                        continue
+                    self.check(response)
+                    if start and response.status_code == 206:
                         content_range = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('content-range', ''))
-                        if (response.status_code != 206 or not content_range
-                                or int(content_range[1]) != offset
+                        if (not content_range or int(content_range[1]) != start
+                                or int(content_range[2]) < start
                                 or int(content_range[2]) + 1 != int(content_range[3])
                                 or response.headers.get('content-encoding', 'identity').lower() != 'identity'):
+                            continue
+                    elif offset:
+                        if response.status_code != 200 or 'content-range' in response.headers:
                             raise ValueError('WebDAV 부분 응답 범위가 올바르지 않습니다.')
-                for chunk in response.iter_bytes(chunk_size=BLOCK_SIZE):
-                    callback(chunk)
-                # Only a full, unencoded response can verify the bytes written by
-                # iter_bytes independently of the WebDAV file size.
-                length = response.headers.get('content-length', '')
-                if (response.status_code == 200 and 'content-range' not in response.headers
-                        and 'transfer-encoding' not in response.headers
-                        and response.headers.get('content-encoding', 'identity').strip().lower() == 'identity'
-                        and length.isascii() and length.isdecimal()):
-                    return int(length)
+                        reset()
+                    for chunk in response.iter_bytes(chunk_size=BLOCK_SIZE):
+                        callback(chunk)
+                    # Only a full, unencoded response can verify the bytes written by
+                    # iter_bytes independently of the WebDAV file size.
+                    length = response.headers.get('content-length', '')
+                    if (response.status_code == 200 and 'content-range' not in response.headers
+                            and 'transfer-encoding' not in response.headers
+                            and response.headers.get('content-encoding', 'identity').strip().lower() == 'identity'
+                            and length.isascii() and length.isdecimal()):
+                        return int(length)
+                    return None
         except httpx.TransportError as exc:
             # Do not expose signed URLs or credentials through exception strings.
             raise RetryableTransferError(f'WebDAV 다운로드 연결이 끊겼습니다 ({type(exc).__name__})') from None

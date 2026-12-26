@@ -302,7 +302,23 @@ class TransferWorker:
             remote = create_remote(profile)
             source, destination = (remote, self.nas) if job["direction"] == "download" else (self.nas, remote)
             if not job["planned"]:
-                job = self.plan(job, source)
+                retry_planning = reconnect and job["direction"] == "download" and job.get("protocol") == "webdav"
+                planning_attempts = 3 if retry_planning else 1
+                for attempt in range(planning_attempts):
+                    try:
+                        if attempt:
+                            self.stop.wait(0.5 * attempt)
+                            self.checkpoint(job_id)
+                            source = remote = create_remote(profile)
+                        job = self.plan(job, source)
+                        break
+                    except RECONNECT_ERRORS:
+                        self.checkpoint(job_id)
+                        if attempt == planning_attempts - 1:
+                            raise
+                        with suppress(Exception):
+                            remote.close()
+                        self.store.patch(job_id, current_file="원본 목록 조회 · 서버 재연결 중")
             if job.get("confirm_conflicts") and self.find_conflicts(job, destination):
                 return
             self.store.patch(job_id, status="running")
@@ -336,6 +352,7 @@ class TransferWorker:
                             self.transfer(job, index, source, destination, remote, preserve_partial=reconnect and attempt < 2)
                             break
                         except RECONNECT_ERRORS:
+                            self.checkpoint(job_id)
                             if not reconnect or attempt == 2:
                                 raise
                             with suppress(Exception):

@@ -5,8 +5,10 @@ import threading
 import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+import httpx
 import pytest
 
+from app import remotes
 from app.remotes import WebDAVStorage
 from app.store import Store
 from app.worker import TransferWorker
@@ -189,5 +191,128 @@ def test_failed_redirect_retries_are_bounded_and_move_keeps_original(tmp_path):
             assert source.read_bytes() == b'keep original'
             assert list(nas.iterdir()) == []
             assert store.transfer_rates.current(job_id) == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('mode', ['copy', 'move'])
+@pytest.mark.parametrize('first_bytes, range_response', [
+    (0, 'supported'),
+    (1024 * 1024, 'supported'),
+    (1024 * 1024, 'rejected'),
+    (1024 * 1024, 'invalid'),
+])
+def test_stalled_webdav_download_recovers_without_manual_resume(tmp_path, monkeypatch, mode, first_bytes, range_response):
+    monkeypatch.setattr(remotes, 'WEBDAV_DOWNLOAD_TIMEOUT', httpx.Timeout(30, read=0.75))
+    root, nas = tmp_path / 'remote', tmp_path / 'nas'
+    root.mkdir()
+    nas.mkdir()
+    payload = os.urandom(2 * 1024 * 1024)
+    source = root / 'movie.bin'
+    source.write_bytes(payload)
+    requests = []
+    release = threading.Event()
+
+    original_remove = WebDAVStorage.remove
+
+    def remove(self, path):
+        assert (nas / source.name).read_bytes() == payload
+        original_remove(self, path)
+
+    monkeypatch.setattr(WebDAVStorage, 'remove', remove)
+
+    def serve(request):
+        assert source.exists()
+        assert not (nas / source.name).exists()
+        requested_range = request.headers.get('Range')
+        requests.append(requested_range)
+        if len(requests) == 1:
+            if first_bytes:
+                request.send_response(200)
+                request.send_header('Content-Length', str(len(payload)))
+                request.end_headers()
+                request.wfile.write(payload[:first_bytes])
+                request.wfile.flush()
+            release.wait(15)
+            return
+        if requested_range and range_response == 'rejected':
+            request.send_response(416)
+            request.send_header('Content-Range', f'bytes */{len(payload)}')
+            request.send_header('Content-Length', '0')
+            request.end_headers()
+            return
+        offset = first_bytes if requested_range and range_response == 'supported' else 0
+        request.send_response(206 if requested_range else 200)
+        request.send_header('Content-Length', str(len(payload) - offset))
+        if requested_range:
+            request.send_header('Content-Range', f'bytes {offset}-{len(payload) - 1}/{len(payload)}')
+        request.end_headers()
+        try:
+            request.wfile.write(payload[offset:])
+        except (BrokenPipeError, ConnectionResetError):
+            if range_response != 'invalid':
+                raise
+
+    store = Store(tmp_path / 'queue')
+    worker = TransferWorker(store, nas)
+    try:
+        with cdn_server(serve) as cdn, webdav_server(root, download_redirect=cdn + '/movie') as profile:
+            try:
+                worker.start()
+                job_id = worker.submit(profile, 'download', mode, ['/movie.bin'], '/')['id']
+                result = wait_for(store, job_id)
+                assert result['status'] == 'succeeded', result['error']
+                expected = [None, f'bytes={first_bytes}-' if first_bytes else None]
+                if range_response != 'supported':
+                    expected.append(None)
+                assert requests == expected
+                assert (nas / 'movie.bin').read_bytes() == payload
+                assert source.exists() == (mode == 'copy')
+                assert not list(nas.glob('.ftn-*'))
+            finally:
+                release.set()
+                worker.shutdown()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('mode', ['copy', 'move'])
+@pytest.mark.parametrize('auto_reconnect', [True, False])
+def test_webdav_download_retries_planning_connection_failure(tmp_path, monkeypatch, mode, auto_reconnect):
+    root, nas = tmp_path / 'remote', tmp_path / 'nas'
+    root.mkdir()
+    (root / 'movie.bin').write_bytes(b'movie payload')
+    connections = []
+    original_init, original_stat = WebDAVStorage.__init__, WebDAVStorage.stat
+
+    def connect(self, profile):
+        original_init(self, profile)
+        connections.append(self)
+
+    def stat(self, path):
+        if self is connections[0]:
+            raise httpx.ReadTimeout('Simulated WebDAV metadata timeout')
+        return original_stat(self, path)
+
+    monkeypatch.setattr(WebDAVStorage, '__init__', connect)
+    monkeypatch.setattr(WebDAVStorage, 'stat', stat)
+    store = Store(tmp_path / 'queue')
+    worker = TransferWorker(store, nas)
+    try:
+        with webdav_server(root) as profile:
+            profile['auto_reconnect'] = auto_reconnect
+            job_id = worker.submit(profile, 'download', mode, ['/movie.bin'], '/')['id']
+            worker.execute(store.job(job_id))
+            result = store.job(job_id)
+            if auto_reconnect:
+                assert result['status'] == 'succeeded', result['error']
+                assert len(connections) == 2
+                assert (nas / 'movie.bin').read_bytes() == b'movie payload'
+                assert (root / 'movie.bin').exists() == (mode == 'copy')
+            else:
+                assert result['status'] == 'failed'
+                assert len(connections) == 1
+                assert not list(nas.iterdir())
+                assert (root / 'movie.bin').read_bytes() == b'movie payload'
     finally:
         store.close()
